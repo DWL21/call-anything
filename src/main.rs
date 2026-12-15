@@ -1,4 +1,5 @@
 mod assistant;
+mod boundary;
 mod flash;
 mod gate;
 mod order;

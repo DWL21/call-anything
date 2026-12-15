@@ -100,7 +100,7 @@ function clearAudio(c){
 }
 function stop(c,reason){
   if(current!==c)return
-  current=null;for(const k of modes)$(k).disabled=false;$('task').hidden=true;clearInterval(c.clock);clearAudio(c)
+  clearTimeout(c.thinking);current=null;for(const k of modes)$(k).disabled=false;$('task').hidden=true;clearInterval(c.clock);clearAudio(c)
   c.stream?.getTracks().forEach(t=>t.stop());c.ws?.close();c.ctx?.close();c.out?.close()
   $('key').hidden=false;$('call').className='';$('call').textContent='통화 시작'
   $('status').textContent=reason;$('hint').textContent='연결되면 먼저 인사드릴게요.';draw(0)
@@ -150,6 +150,7 @@ async function start(){
     ws.onclose=()=>stop(c,'연결이 끊겼어요')
     ws.onmessage=({data})=>{
       if(current!==c)return
+      if(data instanceof ArrayBuffer||['listening','clear','end','retry'].includes(data))clearTimeout(c.thinking)
       if(data instanceof ArrayBuffer)return play(c,data)
       if(data==='ready'){
         ws.send('hello')
@@ -173,7 +174,11 @@ async function start(){
         clearAudio(c);c.waiting=true;line=null
         $('status').textContent='듣고 있어요';$('hint').textContent='AI가 말하는 중에도 끼어들 수 있어요.'
       }else if(data==='thinking'){
-        $('status').textContent='답변을 준비하고 있어요'
+        clearTimeout(c.thinking)
+        c.thinking=setTimeout(()=>{if(current===c)$('status').textContent='답변을 준비하고 있어요'},1800)
+      }else if(data==='listening'){
+        $('status').textContent='듣고 있어요'
+        $('hint').textContent='천천히 이어서 말씀해 주세요.'
       }else if(data==='cancelled'){
         $('task').hidden=true
       }else if(data==='end'||data==='retry'){

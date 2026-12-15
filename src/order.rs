@@ -84,10 +84,31 @@ impl Draft {
         if self.items.is_empty() {
             return format!("네, {}이시군요. 어떤 메뉴로 할까요?", self.method);
         }
+        let items = self
+            .items
+            .iter()
+            .map(|(name, n)| {
+                let quantity = match n {
+                    1 => "한".into(),
+                    2 => "두".into(),
+                    3 => "세".into(),
+                    4 => "네".into(),
+                    _ => n.to_string(),
+                };
+                format!("{name} {quantity} 개")
+            })
+            .collect::<Vec<_>>()
+            .join(if self.items.len() == 2 { "에 " } else { ", " });
+        let method = match self.method.as_str() {
+            "포장" => ", 포장",
+            "배달" => ", 배달",
+            "매장" => ", 매장에서 드시는 걸로",
+            _ => "",
+        };
         if review {
-            format!("지금까지 {summary}, 이렇게 정리했어요.")
+            format!("{items}{method}, 이렇게 말씀하셨어요.")
         } else {
-            format!("{summary}, 이렇게 맞나요?")
+            format!("네, {items}{method} 맞나요?")
         }
     }
 }

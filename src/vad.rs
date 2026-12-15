@@ -13,6 +13,7 @@ pub struct Gate {
     run: usize,
     quiet: usize,
     tail: usize,
+    extension: usize,
 }
 
 pub enum Action {
@@ -33,7 +34,16 @@ impl Gate {
             run: 0,
             quiet: 0,
             tail: ms.div_ceil(20) as usize,
+            extension: 0,
         }
+    }
+    // Repeated restarts in a single sentence suggest a slower speaking rhythm.
+    pub fn resumed(&mut self, continuation: bool) {
+        self.extension = if continuation {
+            (self.extension + 7).min(14)
+        } else {
+            0
+        };
     }
     pub fn push(&mut self, pcm: &[u8]) -> Action {
         let mut samples = [0i16; 320];
@@ -61,7 +71,7 @@ impl Gate {
         }
         self.audio.extend_from_slice(pcm);
         self.quiet = if speech { 0 } else { self.quiet + 1 };
-        if self.quiet >= self.tail || self.audio.len() >= 32000 * 30 {
+        if self.quiet >= self.tail + self.extension || self.audio.len() >= 32000 * 30 {
             let mut audio = std::mem::take(&mut self.audio);
             audio.truncate(
                 audio
@@ -91,4 +101,19 @@ fn pre_roll_and_pause() {
         panic!()
     };
     assert_eq!(audio.len(), 19 * 640);
+}
+
+#[test]
+fn resumed_speech_tolerates_a_longer_pause() {
+    let mut g = Gate::new(280);
+    g.resumed(true);
+    for _ in 0..4 {
+        g.segment(&[1; 640], true);
+    }
+    for _ in 0..20 {
+        assert!(matches!(g.segment(&[0; 640], false), Action::Hold));
+    }
+    assert!(matches!(g.segment(&[0; 640], false), Action::End(_)));
+    g.resumed(false);
+    assert_eq!(g.extension, 0);
 }

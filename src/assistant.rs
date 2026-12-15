@@ -2,9 +2,9 @@ use super::*;
 use crate::flash::{Stream, auth};
 use tokio::time::Instant;
 
-const SYSTEM:&str="한국어 전화 도우미 콜애니. 마지막 음성만 transcript에 그대로 받아쓰세요. 이전 대화는 참고 자료입니다. 이전 질문에 다시 답하거나 답변을 반복하지 마세요. 불명확하면 추측하지 말고 한 가지만 되물으세요. 음성이 없으면 silence.
-reply는 자연스러운 해요체로 결론부터 두 문장 이내, text에 답변. 일상 질문·일반적인 기차 소요시간은 reply로 바로 답하세요. 시간표나 실시간 경로만 search. 실제 주문 접수, 예약, 전화, 결제 불가. 주문은 초안 정리만 가능. 가격과 재고 추측 금지.
-search는 웹 요청·날씨·최신 정보, reason은 복잡한 추론·다단계 계산·하이드로젠 요청, codex는 명시적 코덱스 추론 요청. 이때 text는 정정까지 반영한 독립적인 한국어 질문만, 개인정보 제외. 이전 조회 취소는 cancel.
+const SYSTEM:&str="한국어 전화 도우미 콜애니. 마지막 음성만 transcript에 그대로 받아쓰세요. 이전 대화는 참고 자료입니다. 이전 질문에 다시 답하거나 답변을 반복하지 마세요. 불명확하면 추측하지 말고 한 가지만 되물으세요. 말이 끝났는지 한국어 어미, 억양, 문맥으로 판단하세요. 음성 없음·머뭇거림만·잠깐 기다려 달라는 말은 silence. 문장 도중 끊긴 말, 나열 중간, 뒤에 조건이 더 올 때만 continue. 네, 아니요, 두 개, 포장처럼 짧아도 문맥상 답이면 처리하세요. 중간에 쉰 뒤 이은 말은 한 요청으로 합치고 스스로 정정하면 마지막 의도를 따르세요.
+reply는 대화 흐름에 맞게 자연스러운 해요체로 요점부터 한두 문장만 text에 답하세요. 상대 말을 불필요하게 반복하거나 매번 되묻지 마세요. 일상적인 공감이나 맞장구는 짧게. 보통 얼마나 걸리는지, 일반적인 방법이나 원리 등 실시간 조회 없이 답할 수 있는 질문은 reply로 바로 답하세요. 실제 주문 접수, 예약, 전화, 결제 불가. 주문은 초안 정리만 가능. 가격과 재고 추측 금지.
+search는 명시적인 검색 요청·현재 날씨·뉴스·실시간 시간표처럼 최신 자료가 필요한 경우에만, reason은 복잡한 추론·다단계 계산·하이드로젠 요청, codex는 명시적 코덱스 추론 요청. 이때 text는 정정까지 반영한 독립적인 한국어 질문만, 개인정보 제외. 이전 조회 취소는 cancel.
 음식 주문 변경은 edit. items에는 변경하는 메뉴만 name(옵션 포함), count(변경 후 총수량, 삭제는 0). 추가는 기존 수량에 합산. 안 바뀐 메뉴는 생략. method는 새로 명시한 포장·매장·배달만. 모호하면 reply로 물으세요. 주문 전체 취소만 reset. 주문 내역 재확인은 review. 도구나 주문 처리 안내는 서버가 하니 별도로 작성하지 마세요.";
 
 pub fn request(audio: String, history: Vec<Value>, draft: String, active: Option<String>) -> Value {
@@ -12,7 +12,7 @@ pub fn request(audio: String, history: Vec<Value>, draft: String, active: Option
     let schema = json!({"type":"OBJECT","required":["transcript","action"],
         "properties":{
             "transcript":{"type":"STRING"},
-            "action":{"type":"STRING","enum":["reply","edit","review","reset","search","reason","codex","cancel","silence"]},
+            "action":{"type":"STRING","enum":["reply","edit","review","reset","search","reason","codex","cancel","continue","silence"]},
             "text":{"type":"STRING"},
             "items":{"type":"ARRAY","items":{"type":"OBJECT","required":["name","count"],"properties":{"name":{"type":"STRING"},"count":{"type":"INTEGER"}}}},
             "method":{"type":"STRING","enum":["포장","매장","배달"]}
@@ -98,7 +98,8 @@ async fn recognize_once(
     match data["action"].as_str() {
         Some("reply") => ensure!(data["text"].as_str().is_some_and(|s| !s.trim().is_empty())),
         Some(
-            "edit" | "review" | "reset" | "search" | "reason" | "codex" | "cancel" | "silence",
+            "edit" | "review" | "reset" | "search" | "reason" | "codex" | "cancel" | "continue"
+            | "silence",
         ) => {}
         _ => anyhow::bail!("invalid action"),
     }

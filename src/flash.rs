@@ -3,6 +3,7 @@ use tokio::sync::mpsc;
 
 pub enum Event {
     Wire(Message),
+    Listening,
     Done(String, String),
     Request(String, String),
     Cost(f64),
@@ -242,13 +243,25 @@ async fn turn(
     active: Option<String>,
     out: &Out,
 ) -> Result<()> {
+    let paused = tokio::time::Instant::now();
     let body = assistant::request(wav(audio), history, order.summary(), active.clone());
     let (data, cost) = assistant::recognize(app, body).await?;
     out.send(Event::Cost(cost)).await?;
     let q = data["transcript"].as_str().unwrap_or_default().trim();
     let action = data["action"].as_str().unwrap_or_default();
-    if q.is_empty() || action == "silence" {
-        return Ok(());
+    match boundary::classify(q, action) {
+        boundary::Boundary::Quiet => return Ok(()),
+        boundary::Boundary::Unfinished => {
+            // Listening leaves the raw fragment pending. A new onset aborts this
+            // job and rolls the audio into the next request before any action.
+            out.send(Event::Listening).await?;
+            tokio::time::sleep_until(paused + Duration::from_millis(3300)).await;
+            let prompt = "네, 이어서 말씀해 주세요.";
+            text(out, json!({"kind":"user","text":q})).await?;
+            out.send(Event::Done(q.into(), prompt.into())).await?;
+            return say(app, prompt, out).await;
+        }
+        boundary::Boundary::Complete => {}
     }
     text(out, json!({"kind":"user","text":q})).await?;
     let reply = data["text"].as_str().unwrap_or_default().trim();
@@ -305,7 +318,7 @@ pub async fn call(client: &mut WebSocket, app: Arc<App>) -> Result<()> {
     let mut tasks = tokio::task::JoinSet::new();
     let mut active_query: Option<String> = None;
     let (mut tx, mut rx) = mpsc::channel(48);
-    let mut pending: Option<(tokio::time::Instant, Vec<u8>)> = None;
+    let mut pending: Option<Vec<u8>> = None;
     let mut greeting = true;
     let mut recording = false;
     let mut total = 0.;
@@ -342,26 +355,14 @@ pub async fn call(client: &mut WebSocket, app: Arc<App>) -> Result<()> {
                             recording = true;
                             greeting = false;
                             jobs.abort_all();
-                            if pending
-                                .as_ref()
-                                .is_some_and(|(at, _)| at.elapsed() > Duration::from_millis(1200))
-                            {
-                                pending = None;
-                            }
+                            gate.resumed(pending.is_some());
                             (tx, rx) = mpsc::channel(48);
                             client.send(Message::Text("clear".into())).await?;
                         }
                         vad::Action::End(audio) => {
                             recording = false;
-                            let audio = if let Some((_, mut prev)) = pending.take()
-                                && prev.len() + audio.len() <= 30 * 32000
-                            {
-                                prev.extend(audio);
-                                prev
-                            } else {
-                                audio
-                            };
-                            pending = Some((tokio::time::Instant::now(), audio.clone()));
+                            let audio = boundary::join(pending.take(), audio);
+                            pending = Some(audio.clone());
                             let active = active_query.clone();
                             let (a, out, context, state) =
                                 (app.clone(), tx.clone(), history.clone(), order.clone());
@@ -383,6 +384,9 @@ pub async fn call(client: &mut WebSocket, app: Arc<App>) -> Result<()> {
             }
             Some(event) = rx.recv() => {
                 match event {
+                    Event::Listening => {
+                        client.send(Message::Text("listening".into())).await?;
+                    }
                     Event::Wire(m) => {
                         pending = None;
                         client.send(m).await?;
