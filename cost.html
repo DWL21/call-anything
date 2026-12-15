@@ -8,16 +8,16 @@ body{margin:auto;padding:5vw;max-width:960px;background:#f3f6fa;color:#132e42;fo
 <form><section id="fields"></section></form>
 <div id="summary"></div>
 <button onclick="document.forms[0].reset();calculate()">초기값 복원</button>
-<p><small>일반 모드는 백만 토큰당 음성 입력 $0.50, 텍스트 입력 $0.25, 출력 $1.50, TTS 입력 $0.50, 출력 $6입니다. TTS는 2026년 12월 31일까지의 할인 단가입니다. Live는 백만 토큰당 음성 입력 $3, 출력 $12, 텍스트 입력 $0.75, 출력 $4.50입니다. 문맥 재처리와 추론을 포함해 입력하세요. 통화 시간만 바꾸면 같은 사용량을 새 시간으로 나눕니다. Codex 비용과 세금은 별도입니다. <a href="https://cloud.google.com/model-garden/pricing">공식 요금표</a></small></p>
+<p><small>일반 모드는 백만 토큰당 음성 입력 $0.50, 텍스트 입력 $0.25, 출력 $1.50, TTS 입력 $0.50, 기본 출력 $6, 예비 출력 $9입니다. TTS는 2026년 12월 31일까지의 할인 단가입니다. Live는 백만 토큰당 음성 입력 $3, 출력 $12, 텍스트 입력 $0.75, 출력 $4.50입니다. 문맥 재처리와 추론을 포함해 입력하세요. 통화 시간만 바꾸면 같은 사용량을 새 시간으로 나눕니다. Codex 비용과 세금은 별도입니다. <a href="https://cloud.google.com/model-garden/pricing">공식 요금표</a></small></p>
 <script>
-const specs=[['월 통화 수',1000],['통화당 분',1],['환율 원 / USD',1400],['월 고정비 원',0],['일반 음성 입력',750],['일반 텍스트 입력',1200],['일반 텍스트 출력 및 추론',250],['TTS 텍스트 입력',150],['TTS 음성 출력',750],['Live 음성 입력',750],['Live 음성 출력',750],['Live 텍스트 입력',1200],['Live 텍스트 출력 및 추론',250]]
+const specs=[['월 통화 수',1000],['통화당 분',1],['환율 원 / USD',1400],['월 고정비 원',0],['일반 음성 입력',750],['일반 텍스트 입력',1200],['일반 텍스트 출력 및 추론',250],['TTS 텍스트 입력',150],['기본 TTS 음성 출력',750],['예비 TTS 음성 출력',0],['Live 음성 입력',750],['Live 음성 출력',750],['Live 텍스트 입력',1200],['Live 텍스트 출력 및 추론',250]]
 document.querySelector('#fields').innerHTML=specs.map(([label,value],i)=>`<label>${label}<input type="number" required min="${i<3?0.01:0}" step="any" value="${value}"></label>`).join('')
 const fmt=x=>x.toLocaleString('ko-KR',{maximumFractionDigits:2})+'원'
 function calculate(){
  const summary=document.querySelector('#summary')
  if(!document.forms[0].checkValidity()){summary.textContent='입력값을 확인하세요.';return}
- const [n,m,x,f,i,j,k,l,o,a,b,c,d]=Array.from(document.querySelectorAll('input'),e=>e.valueAsNumber)
- const standard=x*(.5*i+.25*j+1.5*k+.5*l+6*o)/1e6
+ const [n,m,x,f,i,j,k,l,o,r,a,b,c,d]=Array.from(document.querySelectorAll('input'),e=>e.valueAsNumber)
+ const standard=x*(.5*i+.25*j+1.5*k+.5*l+6*o+9*r)/1e6
  const live=x*(3*a+12*b+.75*c+4.5*d)/1e6
  const line=cost=>`분당 ${fmt(cost/m)} · 통화당 ${fmt(cost)} · 고정비 포함 월 ${fmt(n*cost+f)}`
  summary.style.whiteSpace="pre-line"

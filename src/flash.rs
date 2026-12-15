@@ -90,11 +90,15 @@ impl Stream {
 }
 
 // Only race up to the first playable chunk. Never replay a partial sentence.
-async fn first_audio(app: &App, token: &str, body: &Value) -> Result<(Stream, Value)> {
+async fn first_audio(app: &App, token: &str, body: &Value) -> Result<(Stream, Value, f64)> {
     static BACKUPS: Semaphore = Semaphore::const_new(3);
-    let fetch = || async {
-        let mut stream =
-            Stream::request(app, token, "gemini-3.8-flash-lite-tts", body, &app.base).await?;
+    let fetch = |backup: bool| async move {
+        let model = if backup {
+            "gemini-3.8-flash-tts"
+        } else {
+            "gemini-3.8-flash-lite-tts"
+        };
+        let mut stream = Stream::request(app, token, model, body, &app.base).await?;
         while let Some(data) = stream.next().await? {
             if data["candidates"][0]["content"]["parts"]
                 .as_array()
@@ -106,12 +110,12 @@ async fn first_audio(app: &App, token: &str, body: &Value) -> Result<(Stream, Va
                         .is_some_and(|b| !b.is_empty())
                 })
             {
-                return Ok((stream, data));
+                return Ok((stream, data, if backup { 9. } else { 6. }));
             }
         }
         anyhow::bail!("empty speech")
     };
-    let primary = fetch();
+    let primary = fetch(false);
     tokio::pin!(primary);
     let delay = Duration::from_millis(1250);
     if let Ok(result) = timeout(delay, &mut primary).await {
@@ -119,13 +123,13 @@ async fn first_audio(app: &App, token: &str, body: &Value) -> Result<(Stream, Va
             return result;
         }
         let _permit = BACKUPS.try_acquire()?;
-        return fetch().await;
+        return fetch(true).await;
     }
     let Ok(_permit) = BACKUPS.try_acquire() else {
         return primary.await;
     };
     eprintln!("stage=tts backup=true");
-    let backup = fetch();
+    let backup = fetch(true);
     tokio::pin!(backup);
     tokio::select! {
         result=&mut primary=>match result{Ok(v)=>Ok(v),Err(_)=>backup.await},
@@ -137,7 +141,7 @@ async fn speak(app: &App, token: &str, answer: &str, out: &Out) -> Result<()> {
     let body = json!({"contents":[{"role":"user","parts":[{"text":answer,"speechMetadata":{"style":"한국어로 전화 통화하듯 따뜻하고 또렷하게, 가벼운 속도로 자연스럽게 말해요."}}]}],
         "generationConfig":{"responseModalities":["AUDIO"],"speechConfig":{"voiceConfig":{"voice":app.voice}}}});
     let started = tokio::time::Instant::now();
-    let (mut stream, first) =
+    let (mut stream, first, output_rate) =
         timeout(Duration::from_secs(5), first_audio(app, token, &body)).await??;
     let mut first = Some(first);
     let mut bytes = 0;
@@ -171,7 +175,8 @@ async fn speak(app: &App, token: &str, answer: &str, out: &Out) -> Result<()> {
             .get("usageMetadata")
             .filter(|u| u["totalTokenCount"].is_number())
         {
-            cost = 0.5 * count(u, "promptTokenCount") + 6. * count(u, "candidatesTokenCount");
+            cost =
+                0.5 * count(u, "promptTokenCount") + output_rate * count(u, "candidatesTokenCount");
         }
     }
     ensure!(bytes > 0);
@@ -457,19 +462,35 @@ fn no_false_order_confirmation() {
 
 #[tokio::test]
 async fn delayed_synthesis_plays_only_the_winner() {
+    fallback_test(false).await;
+}
+#[tokio::test]
+async fn rate_limit_switches_to_other_voice_model() {
+    fallback_test(true).await;
+}
+#[cfg(test)]
+async fn fallback_test(limited: bool) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = calls.clone();
-    let router = Router::new().fallback(move || {
+    let router = Router::new().fallback(move |uri: axum::http::Uri| {
         let n = counter.fetch_add(1, Ordering::SeqCst);
+        assert!(uri.path().contains(if n == 0 {
+            "flash-lite-tts"
+        } else {
+            "flash-tts"
+        }));
         async move {
+            if n == 0 && limited {
+                return StatusCode::TOO_MANY_REQUESTS.into_response();
+            }
             if n == 0 {
                 tokio::time::sleep(Duration::from_secs(4)).await;
             }
             let encoded = STANDARD.encode([n as u8, 0]);
             let data =
                 json!({"candidates":[{"content":{"parts":[{"inlineData":{"data":encoded}}]}}]});
-            format!("data: {data}\n\n")
+            format!("data: {data}\n\n").into_response()
         }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
