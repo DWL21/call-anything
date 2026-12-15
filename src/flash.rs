@@ -89,23 +89,64 @@ impl Stream {
     }
 }
 
+// Only race up to the first playable chunk. Never replay a partial sentence.
+async fn first_audio(app: &App, token: &str, body: &Value) -> Result<(Stream, Value)> {
+    static BACKUPS: Semaphore = Semaphore::const_new(3);
+    let fetch = || async {
+        let mut stream =
+            Stream::request(app, token, "gemini-3.8-flash-lite-tts", body, &app.base).await?;
+        while let Some(data) = stream.next().await? {
+            if data["candidates"][0]["content"]["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|p| {
+                    p["inlineData"]["data"]
+                        .as_str()
+                        .is_some_and(|b| !b.is_empty())
+                })
+            {
+                return Ok((stream, data));
+            }
+        }
+        anyhow::bail!("empty speech")
+    };
+    let primary = fetch();
+    tokio::pin!(primary);
+    let delay = Duration::from_millis(1250);
+    if let Ok(result) = timeout(delay, &mut primary).await {
+        if result.is_ok() {
+            return result;
+        }
+        let _permit = BACKUPS.try_acquire()?;
+        return fetch().await;
+    }
+    let Ok(_permit) = BACKUPS.try_acquire() else {
+        return primary.await;
+    };
+    eprintln!("stage=tts backup=true");
+    let backup = fetch();
+    tokio::pin!(backup);
+    tokio::select! {
+        result=&mut primary=>match result{Ok(v)=>Ok(v),Err(_)=>backup.await},
+        result=&mut backup=>match result{Ok(v)=>Ok(v),Err(_)=>primary.await},
+    }
+}
+
 async fn speak(app: &App, token: &str, answer: &str, out: &Out) -> Result<()> {
     let body = json!({"contents":[{"role":"user","parts":[{"text":answer,"speechMetadata":{"style":"한국어로 전화 통화하듯 따뜻하고 또렷하게, 가벼운 속도로 자연스럽게 말해요."}}]}],
         "generationConfig":{"responseModalities":["AUDIO"],"speechConfig":{"voiceConfig":{"voice":app.voice}}}});
     let started = tokio::time::Instant::now();
-    let mut stream = timeout(
-        Duration::from_millis(2700),
-        Stream::open(app, token, "gemini-3.8-flash-lite-tts", body),
-    )
-    .await??;
+    let (mut stream, first) =
+        timeout(Duration::from_secs(5), first_audio(app, token, &body)).await??;
+    let mut first = Some(first);
     let mut bytes = 0;
     let mut cost = 0.;
-    let first_deadline = started + Duration::from_millis(2700);
     loop {
-        let next = if bytes == 0 {
-            tokio::time::timeout_at(first_deadline, stream.next()).await??
+        let next = if first.is_some() {
+            first.take()
         } else {
-            timeout(Duration::from_secs(3), stream.next()).await??
+            timeout(Duration::from_secs(4), stream.next()).await??
         };
         let Some(data) = next else { break };
         for part in data["candidates"][0]["content"]["parts"]
@@ -154,7 +195,7 @@ async fn auth(app: &App) -> Result<String> {
 
 const PROMPT:&str="한국어 전화 AI 콜애니. 반드시 마지막 오디오에만 해요체로 짧게 응답. 이전 질문은 반복하지 마세요. 줄마다 아래 값만 출력하고 표제나 마크다운은 금지.
 첫 줄: 사용자 발화 그대로 받아쓰기(시각 제외).
-둘째 줄: 즉시 답할 한 문장. 단 최신 정보·웹검색·날씨면 @검색 뒤에 독립적 검색어, 복잡한 추론·코덱스 요청이면 @심화 뒤에 독립적 질문, 조회 취소면 @취소. 도구에 개인정보 제외.
+둘째 줄: 즉시 답할 한 문장. 일반적인 이동 소요시간은 바로 답하세요. 단 최신 정보·웹검색·날씨면 @검색 뒤에 독립적 검색어, 복잡한 추론·코덱스 요청이면 @심화 뒤에 독립적 질문, 조회 취소면 @취소. 도구에 개인정보 제외.
 음식 주문이면 둘째 줄은 바뀐 메뉴·수량만 한 번 복창. 이미 말한 수량 되묻기, 추가 메뉴 제안, 준비 약속 금지. 주문에 한해 셋째 줄은 @주문 뒤에 명시된 전체 메뉴·수량·옵션·포장 여부를 누적해 정정 반영. 전체 취소는 @주문 취소. 최종 확인 시 전체 요약. 실제 주문 접수·전화·결제 불가, 가격과 재고 추측 금지.";
 const LEAD: &str = "잠시만요, 확인해 볼게요.";
 static WAIT: tokio::sync::OnceCell<Vec<u8>> = tokio::sync::OnceCell::const_new();
@@ -384,6 +425,9 @@ fn draft_reply(state: &str, answer: &str) -> String {
     }
     if [
         "준비",
+        "하겠습니다",
+        "해 드릴게",
+        "해드릴게",
         "접수",
         "완료",
         "결제",
@@ -409,4 +453,51 @@ fn no_false_order_confirmation() {
     let draft = "김치찌개 1개, 공깃밥 2개 포장";
     let answer = draft_reply(draft, "주문 접수가 완료됐어요.");
     assert!(answer.contains(draft) && !answer.contains("완료"));
+}
+
+#[tokio::test]
+async fn delayed_synthesis_plays_only_the_winner() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let router = Router::new().fallback(move || {
+        let n = counter.fetch_add(1, Ordering::SeqCst);
+        async move {
+            if n == 0 {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+            }
+            let encoded = STANDARD.encode([n as u8, 0]);
+            let data =
+                json!({"candidates":[{"content":{"parts":[{"inlineData":{"data":encoded}}]}}]});
+            format!("data: {data}\n\n")
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let app = App {
+        http: reqwest::Client::new(),
+        base,
+        voice: String::new(),
+        provider: None,
+        endpoint: String::new(),
+        setup: Value::Null,
+        slots: Semaphore::new(1),
+        silence: 350,
+        codes: HashMap::new(),
+        origin: String::new(),
+        proxy: tools::Proxy::new().unwrap(),
+    };
+    let (tx, mut rx) = mpsc::channel(8);
+    speak(&app, "mock", "테스트", &tx).await.unwrap();
+    drop(tx);
+    let mut chunks = vec![];
+    while let Some(event) = rx.recv().await {
+        if let Event::Wire(Message::Binary(pcm)) = event {
+            chunks.push(pcm.to_vec())
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(chunks, vec![vec![1, 0]]);
+    server.abort();
 }
