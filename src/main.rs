@@ -198,7 +198,10 @@ async fn call(client: &mut WebSocket, app: Arc<App>) -> Result<()> {
                         }
                         client.send(Message::Text("thinking".into())).await?;
                         jobs.spawn(async move{
+                            let start=tokio::time::Instant::now();
+                            let input_ms=audio.len()/32;
                             let answer=timeout(Duration::from_secs(25),flash::turn(&app,audio,context,&out)).await;
+                            eprintln!("stage=turn input_ms={input_ms} elapsed_ms={} ok={}",start.elapsed().as_millis(),matches!(answer,Ok(Ok(()))));
                             #[cfg(test)] if let Ok(Err(e))=&answer{eprintln!("mock request {e:?}");}
                             if !matches!(answer,Ok(Ok(()))){
                                 let _=out.send(flash::Event::Wire(Message::Text("retry".into()))).await;
