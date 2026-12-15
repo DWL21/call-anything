@@ -22,7 +22,7 @@ article{margin:32px 0}article b{margin-right:auto}#erase{background:transparent;
 @media(max-width:480px){main{padding:16px}.row{flex-direction:column}.row>*{width:100%}}
 #log .sources:before{content:"Google 검색"}#log a{display:block;color:#146143;padding:3px 0}#usage{display:block;text-align:right}</style>
 <main>
-<header><b>Call Anything</b><small>한국어 · Gemini Live</small></header>
+<header><b>Call Anything</b><small>한국어 · Gemini 3.8 Flash</small></header>
 <section>
 <div id="bars" aria-hidden="true"></div>
 <h1 id="status" role="status">무엇이든 물어보세요</h1>
@@ -32,7 +32,7 @@ article{margin:32px 0}article b{margin-right:auto}#erase{background:transparent;
 <footer><span id="time">00:00 / 05:00</span><span id="delay">첫 응답 추정 · —</span></footer>
 <article><header><b>대화 기록</b><button id="erase">지우기</button></header>
 <div id="log"></div><small id="usage"></small>
-<p>통화 중 음성이 Google Cloud로 전송되며 최신 정보는 Google 검색으로 확인합니다. 이 서버는 음성이나 대화 내용을 저장하지 않아요. 화면의 기록은 새로고침하면 사라집니다.</p>
+<p>통화 중 음성이 Google Cloud로 전송되며 최신 정보는 Google 검색으로 확인합니다. 복잡한 질문은 전사문과 직전 대화 한 쌍을 Solveline의 Codex 프록시로 보낼 수 있습니다. 이 서버는 음성이나 대화 내용을 저장하지 않아요. 화면의 기록은 새로고침하면 사라집니다.</p>
 </article>
 </main>
 <script>
@@ -64,7 +64,17 @@ function event(c,msg){
     line=null
   }else if(msg.kind==='usage'){
     const audio=(msg.details||[]).find(t=>t.modality==='AUDIO')
-    $('usage').textContent='최근 응답 기준 · 입력 '+(msg.input??'—')+' 토큰 (음성 '+(audio?.tokenCount??0)+') · 출력 '+(msg.output??'—')
+    c.usage+=(c.usage?' · 검색 ':'입력 ')+(msg.input??'—')+' 토큰 (음성 '+(audio?.tokenCount??0)+') · 출력 '+(msg.output??'—')
+    $('usage').textContent=c.usage+(c.tts?' · 합성 '+c.tts:'')
+  }else if(msg.kind==='tts'){
+    c.tts+=msg.output||0
+    $('usage').textContent=c.usage+' · 합성 '+c.tts
+  }else if(msg.kind==='reasoning'){
+    $('hint').textContent='Codex가 검토한 답변이에요.'
+  }else if(msg.kind==='searching'){
+    $('hint').textContent='Google 검색으로 확인하고 있어요.'
+  }else if(msg.kind==='deep'){
+    $('status').textContent='조건을 확인하고 있어요'
   }else caption(msg)
 }
 function clearAudio(c){
@@ -83,17 +93,26 @@ function play(c,data){
   const buf=out.createBuffer(1,pcm.length,24000),ch=buf.getChannelData(0)
   for(let i=0;i<pcm.length;i++)ch[i]=pcm[i]/32768
   const src=out.createBufferSource();src.buffer=buf;src.connect(out.destination)
-  c.next=Math.max(out.currentTime+.012,c.next)
+  if(!c.next){
+    c.next=out.currentTime+.14
+    $('status').textContent='답변 중이에요'
+  }else if(c.next<out.currentTime){
+    c.next=out.currentTime+.08
+    c.gaps++
+  }
   if(c.waiting&&c.last){
     $('delay').textContent='첫 응답 추정 · '+Math.round(performance.now()-c.last+(c.next-out.currentTime)*1000)+' ms'
     c.waiting=false
   }
-  src.start(c.next);c.next+=buf.duration;c.sources.add(src);src.onended=()=>c.sources.delete(src)
+  src.start(c.next);c.next+=buf.duration;c.sources.add(src);src.onended=()=>{
+    c.sources.delete(src)
+    if(current===c && !c.sources.size && c.finished)$('status').textContent='듣고 있어요'
+  }
 }
 async function start(){
   if(current)return stop(current,'통화를 마쳤어요')
   if(!$('key').value){$('key').focus();$('status').textContent='접속 코드를 입력해 주세요';return}
-  const c=current={sources:new Set(),next:0,waiting:true}
+  const c=current={sources:new Set(),next:0,waiting:true,gaps:0,tts:0,usage:""}
   line=null;$('usage').textContent='';$('key').hidden=true;$('call').className='active';$('call').textContent='통화 종료'
   $('status').textContent='연결 중이에요';$('delay').textContent='첫 응답 추정 · —'
   try{
@@ -113,6 +132,7 @@ async function start(){
       if(current!==c)return
       if(data instanceof ArrayBuffer)return play(c,data)
       if(data==='ready'){
+        ws.send('hello')
         $('status').textContent='듣고 있어요';$('hint').textContent='AI가 말하는 중에도 끼어들 수 있어요.'
         const started=performance.now()
         c.clock=setInterval(()=>{
@@ -129,9 +149,15 @@ async function start(){
           draw(Math.min(1,rms*9))
         }
         c.ctx.createMediaStreamSource(stream).connect(capture).connect(c.ctx.destination)
-      }else if(data==='clear'||data==='end'){
-        if(data==='clear')clearAudio(c)
-        c.waiting=true;line=null
+      }else if(data==='clear'){
+        clearAudio(c);c.waiting=true;c.finished=false;c.tts=0;c.usage='';line=null
+        $('status').textContent='듣고 있어요';$('hint').textContent='AI가 말하는 중에도 끼어들 수 있어요.'
+      }else if(data==='thinking'){
+        $('status').textContent='답변을 준비하고 있어요'
+      }else if(data==='end'||data==='retry'){
+        c.finished=true;line=null
+        if(!c.sources.size)$('status').textContent='듣고 있어요'
+        if(data==='retry')$('hint').textContent='답변을 마치지 못했어요. 다시 말씀해 주세요.'
       }else if(data.startsWith('{'))event(c,JSON.parse(data))
       else stop(c,({denied:'접속 코드를 확인해 주세요',limit:'5분 통화를 마쳤어요',busy:'지금은 통화 중이에요',failed:'AI 연결에 실패했어요'})[data]||'통화가 종료됐어요')
     }

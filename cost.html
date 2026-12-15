@@ -1,16 +1,16 @@
 <!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Gemini Live 원가 계산기</title>
+<title>Gemini Flash 원가 계산기</title>
 <style>
 body{margin:auto;padding:5vw;max-width:960px;background:#f3f6fa;color:#132e42;font:16px/1.6 system-ui}small{color:#526477}b{color:#007764}section,table{background:white;border-radius:14px;width:100%;margin:18px 0}section{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:16px;padding:20px;box-sizing:border-box}input{display:block;width:100%;box-sizing:border-box;border:1px solid #cedae2;border-radius:6px;padding:9px;font:inherit}label{font-size:14px}td,th{padding:12px;text-align:right;border-bottom:1px solid #edf1f5}td:first-child,th:first-child{text-align:left}article{overflow:auto}table{white-space:nowrap}h1{line-height:1.2}
 </style>
 <b>CALL ANYTHING　/　VERTEX AI</b><h1>한국어 음성 통화 원가</h1>
-Gemini 3.8 Live의 백만 토큰당 공개 단가를 적용합니다. 초기 토큰 수는 계산 예시입니다. 실제 청구서의 유형별 토큰 수로 바꿔 주세요.
+Gemini 3.8 Flash와 Flash-Lite TTS의 2026년 12월 말까지 공개 단가를 기준으로 합니다. 초기 토큰 수는 계산 예시입니다. 실제 청구서의 유형별 토큰 수로 바꿔 주세요.
 <form><section id="fields"></section></form>
 <div id="summary"></div>
 <button onclick="document.forms[0].reset();calculate()">초기값 복원</button>
-<p><small>오디오 입력 $3, 출력 $12, 텍스트 입력 $0.75, 출력 $4.50 기준입니다. 누적 문맥과 추론 토큰 등 청구 대상 전체를 포함해 입력하세요. Google 검색은 Gemini 3·4 모델 공유 월 5,000쿼리 초과 시 쿼리당 $0.014입니다. 한 질문에서 여러 쿼리가 나올 수 있습니다. 세금과 무료 크레딧은 제외합니다. 개발 버전은 브라우저 통화여서 전화 회선료가 없습니다.</small></p>
+<p><small>백만 토큰당 Flash 글로벌 입력 $0.75, 출력 $3.75, 합성 입력 $0.50, 출력 $6 기준입니다. 2027년 1월부터 표준 단가가 두 배로 변경될 예정입니다. 중복 호출과 지역 차액, Codex 비용은 별도입니다. 누적 문맥과 추론 토큰 등 청구 대상 전체를 포함해 입력하세요. Google 검색은 Gemini 3·4 모델 공유 월 5,000쿼리 초과 시 쿼리당 $0.014입니다. 한 질문에서 여러 쿼리가 나올 수 있습니다. 세금과 무료 크레딧은 제외합니다. 개발 버전은 브라우저 통화여서 전화 회선료가 없습니다.</small></p>
 <script>
-const specs=[['월 통화 수',1000],['통화당 분',3],['환율 원 / USD',1400],['월 고정비 원',0],['건당 입력 음성 토큰',5400],['건당 출력 음성 토큰',1800],['건당 입력 텍스트 토큰',500],['건당 출력 텍스트 토큰',300],['월 검색 쿼리 수',0],['남은 무료 쿼리',5000]]
+const specs=[['월 통화 수',1000],['통화당 분',3],['환율 원 / USD',1400],['월 고정비 원',0],['통화당 Flash 총 입력',4000],['통화당 Flash 총 출력',500],['통화당 TTS 입력',500],['통화당 TTS 출력',1500],['월 검색 쿼리 수',0],['남은 무료 쿼리',5000]]
 document.querySelector('#fields').innerHTML=specs.map(([label,value],i)=>`<label>${label}<input type="number" required min="${i<3?0.01:0}" step="any" value="${value}"></label>`).join('')
 const fmt=x=>x.toLocaleString('ko-KR',{maximumFractionDigits:2})+'원'
 function calculate(){
@@ -18,7 +18,7 @@ function calculate(){
  if(!document.forms[0].checkValidity()){summary.textContent='입력값을 확인하세요.';return}
  const [n,m,x,f,a,b,c,d,q,free]=Array.from(document.querySelectorAll('input'),e=>e.valueAsNumber)
  const search=Math.max(0,q-Math.min(free,5000))*.014*x
- const cost=x*(3*a+12*b+.75*c+4.5*d)/1e6
+ const cost=x*(.75*a+3.75*b+.5*c+6*d)/1e6
  summary.textContent=`AI 분당 ${fmt(cost/m)} · 통화당 ${fmt(cost)} · 월 검색비 ${fmt(search)} · 고정비 포함 월 ${fmt(n*cost+f+search)}`
 }
 document.forms[0].oninput=calculate

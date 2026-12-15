@@ -5,8 +5,7 @@ services:
     environment:
       GOOGLE_APPLICATION_CREDENTIALS: /run/private/adc.json
       GCP_PROJECT: ${GCP_PROJECT:?set GCP_PROJECT}
-      LOCATION: ${LOCATION:-us-central1}
-      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.8-live}
+      REASONING_URL: ${REASONING_URL:-}
       VOICE: ${VOICE:-Achird}
       SILENCE_MS: ${SILENCE_MS:-350}
       MAX_CALLS: ${MAX_CALLS:-100}

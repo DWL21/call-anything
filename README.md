@@ -1,17 +1,21 @@
 # Call Anything
 
-브라우저에서 한국어로 통화하는 Rust 음성 에이전트입니다. 사용자가 먼저 말하면 Gemini Live가 음성으로 답합니다. 마이크 권한과 접속 코드가 필요합니다.
+브라우저에서 한국어로 통화하는 Rust 음성 에이전트입니다. 통화가 연결되면 콜애니가 먼저 인사합니다. 말하는 중간에 끼어들어 질문을 정정할 수 있습니다. 마이크 권한과 접속 코드가 필요합니다.
 
 ```mermaid
 flowchart LR
   A[브라우저 AudioWorklet] <-->|HTTPS / WSS| B[Cloudflare Tunnel]
   B <-->|로컬 포트| C[Docker · Rust Axum]
-  C <-->|인증된 WebSocket| D[Vertex AI Gemini Live]
+  C -->|질문 음성| D[Vertex AI Gemini 3.8 Flash]
+  D -->|일반 답변| T[Gemini 3.8 Flash-Lite TTS]
+  D -->|최신 정보| S[Google 검색] --> T
+  D -->|심화 질문 텍스트| R[선택적 Codex 프록시] --> T
+  T -->|24 kHz PCM| C
 ```
 
 ## 로컬 실행
 
-Docker Compose, Google Cloud CLI, Vertex AI API가 활성화된 프로젝트와 추론 권한이 필요합니다. [지원 모델과 리전](https://docs.cloud.google.com/gemini/platform/models/live-api/start-manage-session)을 확인하세요. 개발용 기본 모델은 gemini-3.8-live, 리전은 us-central1, 음색은 Achird입니다.
+Docker Compose, Google Cloud CLI, Vertex AI API가 활성화된 프로젝트와 추론 권한이 필요합니다. [Gemini 3.8 Flash](https://docs.cloud.google.com/gemini/platform/models/gemini/3-8-flash)와 [Gemini 3.8 Flash-Lite TTS](https://docs.cloud.google.com/gemini/platform/models/text-to-speech)를 사용합니다. 기본 음색은 Achird입니다.
 
 ```sh
 umask 077
@@ -34,17 +38,19 @@ docker compose up -d --build
 - 음성과 전사문은 애플리케이션에서 저장하지 않습니다. 음성은 추론을 위해 Google Cloud로 전송됩니다. 브라우저의 전사 기록은 지우거나 새로고침할 때까지 남습니다.
 - 인터넷전화 회선 비용은 없습니다. Vertex AI 사용료와 서버 비용이 발생할 수 있습니다. [계산기](./cost.html)를 내려받아 브라우저에서 열고 [공식 요금](https://cloud.google.com/vertex-ai/generative-ai/pricing)에 맞춰 토큰량을 입력하세요.
 
-## 음성 경로와 검증
+## 대화 처리
 
-- 입력은 16kHz 모노 PCM16 LE 20ms 단위입니다. Rust가 음성을 즉시 전달하고 Gemini의 24kHz 응답을 순차 재생합니다. 인터럽트 수신 시 대기 중인 음성을 취소합니다. 전사 결과를 기다리지 않습니다.
-- 말끝 감지 기본값은 350ms입니다. 첫 응답 표시는 마이크 레벨이 기준을 넘은 마지막 순간부터 첫 재생 예약까지의 추정치입니다. 소음이나 기기 출력 지연에 따라 체감과 다를 수 있습니다.
-- `cargo test --locked`로 다중 음성 조각과 끼어들기 처리를 확인합니다. Python websockets 15 이상에서 `CALL_TOKEN`과 `PUBLIC_ORIGIN`을 환경 변수로 설정하고 `python3 tests/voice.py sample.pcm`을 실행하면 실제 GCP를 호출합니다. 동의받은 무음 여백이 짧은 16kHz 모노 PCM16 LE 파일을 사용하세요. 이 테스트는 전사 내용을 터미널에 출력합니다.
-- 정식 전화 연결 전에 숫자·주소·지명·말 중간 쉼·끼어들기를 실제 기기에서 반복하여 누락률과 지연의 중앙값 및 95백분위를 확인합니다. 이후 수신 전용 SIP 어댑터가 G.711 8kHz와 위 PCM 규격 사이를 변환하고 동일한 통화 프로토콜을 사용하도록 확장할 계획입니다. 현재는 브라우저만 지원합니다.
+- 브라우저에서 16kHz 모노 PCM16 LE를 20ms마다 보냅니다. 서버의 WebRTC VAD가 직전 약 240ms를 포함해 발화를 모읍니다. 발화 끝 무음은 기본 350ms입니다. 최대 30초 단위로 인식하고, 응답 전 짧은 쉼 뒤에 다시 말하면 이전 발화를 합쳐 재요청합니다.
+- Flash가 한 번의 요청으로 전사와 응답 경로를 정합니다. 일반 질문은 같은 요청에서 답합니다. 기본 global 요청이 2.2초 안에 응답 헤더를 주지 않으면 도쿄 리전에 중복 요청을 최대 4개 동시 허용합니다. 먼저 성공한 응답만 사용합니다. 취소된 요청에도 요금이 발생할 수 있습니다.
+- 최신 정보는 별도 Flash 요청에서 Google 검색을 수행합니다. 출처가 없거나 12초가 지나면 확인 실패를 안내합니다. 검색 중에는 질문에 맞춰 짧게 안내합니다.
+- 심화 질문에만 선택적으로 REASONING_URL의 HTTPS 프록시를 사용합니다. 이때 서버의 secrets/proxy_token에 도구 사용이 제한된 전용 인증값을 넣습니다. 프록시 요청은 텍스트 질문과 직전 질문·답변 한 쌍을 포함한 prompt, model, effort 필드를 사용하고 응답에서 answer를 읽습니다. 기본값은 gpt-6.2-sol, low입니다. 한 번에 1건만 허용하며 4.6초 초과·혼잡·인증 실패 시 Flash의 답을 사용합니다. 프록시를 지정하지 않으면 Flash만 사용합니다.
+- 최근 세 번의 질의응답을 통화 메모리에 유지합니다. 새 발화가 들어오면 진행 중인 작업과 재생을 취소합니다. 브라우저 음성 합성은 사용하지 않습니다. 서버 시작 시 고정 인사만 합성해 메모리에 보관하고, 답변은 Gemini TTS 출력이 도착하는 대로 140ms 재생 여유를 두고 이어 붙입니다.
+- 화면에 표시되는 토큰 수는 완료된 요청의 참고값입니다. [Vertex AI 요금](https://cloud.google.com/vertex-ai/generative-ai/pricing) 및 [음성 합성 요금](https://cloud.google.com/text-to-speech/pricing)을 참고하세요. 검색, 중복 요청, 취소, 추론, 프록시 비용은 청구서로 확인합니다.
 
-## 동시 통화와 비용 관리
+## 운영과 검증
 
-- 프로세스 하나가 MAX_CALLS(기본 100, 범위 1~100)만큼의 통화 슬롯을 관리합니다. 접속 코드 한도와 전체 한도를 통과한 경우에만 Vertex AI에 연결합니다. 초과 요청에는 busy를 반환합니다. 종료 시 슬롯을 반납합니다. 복제본을 늘리면 전역 한도와 사용자별 한도를 별도로 조정해야 합니다.
-- 100개 세션이 쉬지 않고 동시에 송수신할 경우 브라우저 쪽 PCM은 초당 입력 3.2 MB, 출력 4.8 MB이고 Vertex AI 쪽은 Base64 변환으로 약 1.33배입니다. 양방향 중계 시 서버 수신 약 77 Mbps, 송신 약 73 Mbps에 JSON과 네트워크 오버헤드가 더해집니다. 실제 운영 전에는 회선, 프록시, 리전별 쿼터와 지연을 함께 확인하세요.
-- `cargo test --release --locked -- --ignored --nocapture`로 로컬 모의 부하 시험을 실행합니다. 100개 클라이언트가 각각 20ms 간격으로 500개 프레임을 보내고, 모의 모델에서 매번 960바이트를 돌려줍니다. 101번째 연결 거절과 종료 후 슬롯 회수도 검증합니다. 외부 네트워크, TLS, Gemini 추론, 장시간 부하는 별도 시험 대상입니다.
-- 게이트웨이는 입력이 거의 무음이면 전달을 보류하고 직전 240ms를 보존합니다. 발화 후에는 기본 약 600ms까지 유지합니다. 소음이 크면 전송은 계속될 수 있습니다. 전송량 감소와 청구 토큰 감소는 다를 수 있습니다. 화면에는 API가 반환한 최근 응답의 입력·출력 토큰을 표시합니다. 전체 청구액은 Cloud Billing에서 확인하세요.
-- Gemini Live가 최신 정보와 명시적 검색 요청에 Google 검색을 사용합니다. 검색 메타데이터가 오면 쿼리 수와 HTTPS 출처 최대 6개를 보여줍니다. 검색어에 민감한 정보를 넣지 마세요. 무료 검색 쿼리는 다른 모델과 공유합니다. 통화별 시간 제한 외에 일별 비용 차단은 없으므로 운영 규모를 늘리기 전에 예산 알림과 사용자별 일일 한도를 준비하세요.
+프로세스당 MAX_CALLS 한도는 최대 100입니다. 코드별 동시 접속 수와 전체 한도 초과 시 busy를 반환합니다. 실서비스 처리량은 모델별 요청·토큰 할당량, 서버와 회선 상황에 따라 달라집니다. 일별 비용 차단은 없습니다. 현재 서비스는 웹 통화 전용이며 SMS, 일반 전화 연결, 장기 개인화 메모리는 제공하지 않습니다.
+
+- `cargo test --locked`로 기본 동작을 검사합니다.
+- `cargo test --release --locked -- --ignored --nocapture`는 100개 연결에서 각 5번씩 모의 HTTP 추론과 합성을 수행합니다. 101번째 연결 거절과 슬롯 반환도 확인합니다. 실제 GCP 동시 추론, WAN, 장시간 부하는 포함하지 않습니다.
+- Python websockets 15 이상으로 CALL_TOKEN과 PUBLIC_ORIGIN을 설정하고 `python3 tests/voice.py sample.pcm`을 실행하면 실제 API를 호출합니다. 짧은 무음 여백의 16kHz 모노 PCM16 LE 파일을 사용하세요. 이 시험은 전사 내용을 터미널에 출력합니다.
