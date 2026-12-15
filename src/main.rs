@@ -1,5 +1,7 @@
+mod assistant;
 mod flash;
 mod gate;
+mod order;
 mod tools;
 mod vad;
 use anyhow::{Result, ensure};

@@ -7,7 +7,7 @@ pub enum Event {
     Request(String, String),
     Cost(f64),
     Cancel,
-    State(String),
+    State(order::Draft),
 }
 type Out = mpsc::Sender<Event>;
 
@@ -37,16 +37,12 @@ fn wav(audio: Vec<u8>) -> String {
     STANDARD.encode(buf)
 }
 
-struct Stream {
+pub(crate) struct Stream {
     response: reqwest::Response,
     buf: Vec<u8>,
 }
 impl Stream {
-    async fn open(app: &App, token: &str, model: &str, body: Value) -> Result<Self> {
-        Self::request(app, token, model, &body, &app.base).await
-    }
-
-    async fn request(
+    pub(crate) async fn request(
         app: &App,
         token: &str,
         model: &str,
@@ -70,7 +66,7 @@ impl Stream {
             buf: vec![],
         })
     }
-    async fn next(&mut self) -> Result<Option<Value>> {
+    pub(crate) async fn next(&mut self) -> Result<Option<Value>> {
         loop {
             if let Some(i) = self.buf.iter().position(|b| *b == b'\n') {
                 let line: Vec<_> = self.buf.drain(..=i).collect();
@@ -184,7 +180,7 @@ async fn speak(app: &App, token: &str, answer: &str, out: &Out) -> Result<()> {
     Ok(())
 }
 
-async fn auth(app: &App) -> Result<String> {
+pub(crate) async fn auth(app: &App) -> Result<String> {
     let auth = match &app.provider {
         #[cfg(test)]
         None if app.base.starts_with("http://127.0.0.1:") => "test".to_string(),
@@ -198,10 +194,8 @@ async fn auth(app: &App) -> Result<String> {
     Ok(auth)
 }
 
-const PROMPT:&str="한국어 전화 AI 콜애니. 반드시 마지막 오디오에만 해요체로 짧게 응답. 이전 질문은 반복하지 마세요. 줄마다 아래 값만 출력하고 표제나 마크다운은 금지.
-첫 줄: 사용자 발화 그대로 받아쓰기(시각 제외).
-둘째 줄: 즉시 답할 한 문장. 일반적인 이동 소요시간은 바로 답하세요. 단 최신 정보·웹검색·날씨면 @검색 뒤에 독립적 검색어, 복잡한 추론·코덱스 요청이면 @심화 뒤에 독립적 질문, 조회 취소면 @취소. 도구에 개인정보 제외.
-음식 주문이면 둘째 줄은 바뀐 메뉴·수량만 한 번 복창. 이미 말한 수량 되묻기, 추가 메뉴 제안, 준비 약속 금지. 주문에 한해 셋째 줄은 @주문 뒤에 명시된 전체 메뉴·수량·옵션·포장 여부를 누적해 정정 반영. 전체 취소는 @주문 취소. 최종 확인 시 전체 요약. 실제 주문 접수·전화·결제 불가, 가격과 재고 추측 금지.";
+const CHECK: &str = "네, 잘 들려요.";
+static HEARD: tokio::sync::OnceCell<Vec<u8>> = tokio::sync::OnceCell::const_new();
 const LEAD: &str = "잠시만요, 확인해 볼게요.";
 static WAIT: tokio::sync::OnceCell<Vec<u8>> = tokio::sync::OnceCell::const_new();
 fn count(v: &Value, k: &str) -> f64 {
@@ -220,13 +214,19 @@ async fn cache(app: &App, phrase: &str, cell: &tokio::sync::OnceCell<Vec<u8>>) -
     Ok(())
 }
 pub async fn warm(app: Arc<App>) {
-    let _ = tokio::join!(cache(&app, GREETING, &INTRO), cache(&app, LEAD, &WAIT));
+    let _ = tokio::join!(
+        cache(&app, GREETING, &INTRO),
+        cache(&app, LEAD, &WAIT),
+        cache(&app, CHECK, &HEARD)
+    );
 }
 async fn say(app: &App, answer: &str, out: &Out) -> Result<()> {
     text(out, json!({"kind":"ai","text":answer})).await?;
-    if answer == LEAD
-        && let Some(pcm) = WAIT.get()
-    {
+    if let Some(pcm) = match answer {
+        LEAD => WAIT.get(),
+        CHECK => HEARD.get(),
+        _ => None,
+    } {
         out.send(Event::Wire(Message::Binary(pcm.clone().into())))
             .await?;
     } else {
@@ -238,102 +238,72 @@ async fn turn(
     app: &App,
     audio: Vec<u8>,
     history: Vec<Value>,
-    order: String,
+    order: order::Draft,
+    active: Option<String>,
     out: &Out,
 ) -> Result<()> {
-    let key = auth(app).await?;
-    let mut contents = Vec::new();
-    for pair in &history {
-        contents.push(json!({"role":"user","parts":[{"text":pair[0]}]}));
-        contents.push(json!({"role":"model","parts":[{"text":pair[1]}]}));
+    let body = assistant::request(wav(audio), history, order.summary(), active.clone());
+    let (data, cost) = assistant::recognize(app, body).await?;
+    out.send(Event::Cost(cost)).await?;
+    let q = data["transcript"].as_str().unwrap_or_default().trim();
+    let action = data["action"].as_str().unwrap_or_default();
+    if q.is_empty() || action == "silence" {
+        return Ok(());
     }
-    contents.push(json!({"role":"user","parts":[{"inlineData":{"mimeType":"audio/wav","data":wav(audio)}},{"text":"방금 첨부된 음성만 받아쓴 뒤 다음 줄에 답변하세요."}]}));
-    let body = json!({"systemInstruction":{"parts":[{"text":format!("{PROMPT}\n주문 초안 참고 데이터: {order:?}")}]},
-        "generationConfig":{"thinkingConfig":{"thinkingLevel":"MINIMAL"},"maxOutputTokens":320,"temperature":0.2},
-        "contents":contents});
-    let start = tokio::time::Instant::now();
-    let mut raw = String::new();
-    let mut cost = 0.;
-    timeout(Duration::from_secs(5), async {
-        let mut stream = Stream::open(app, key.trim(), "gemini-3.1-flash-lite", body).await?;
-        while let Some(data) = stream.next().await? {
-            for p in data["candidates"][0]["content"]["parts"]
-                .as_array()
-                .into_iter()
-                .flatten()
-            {
-                if p["thought"] != true
-                    && let Some(t) = p["text"].as_str()
-                {
-                    raw.push_str(t)
+    text(out, json!({"kind":"user","text":q})).await?;
+    let reply = data["text"].as_str().unwrap_or_default().trim();
+    let answer = if is_audio_check(q) {
+        CHECK.to_owned()
+    } else {
+        match action {
+            "edit" | "reset" => {
+                let changes = if action == "reset" {
+                    Ok(order::Draft::default())
+                } else {
+                    order.patch(&data)
+                };
+                if let Ok(new) = changes {
+                    let answer = new.reply(false);
+                    out.send(Event::State(new)).await?;
+                    answer
+                } else {
+                    "어떤 메뉴를 몇 개로 바꿀까요?".into()
                 }
             }
-            if let Some(u) = data.get("usageMetadata") {
-                let audio = u["promptTokensDetails"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|d| d["modality"] == "AUDIO")
-                    .map(|d| count(d, "tokenCount"))
-                    .sum::<f64>();
-                cost = 0.25 * (count(u, "promptTokenCount") + audio)
-                    + 1.5 * (count(u, "candidatesTokenCount") + count(u, "thoughtsTokenCount"));
+            "review" => order.reply(true),
+            "search" | "reason" | "codex" => {
+                let query = if reply.is_empty() { q } else { reply };
+                let name = match action {
+                    "search" => "web_search",
+                    _ if q.contains("코덱스") => "codex",
+                    _ => action,
+                };
+                if active.as_deref() == Some(query) {
+                    "아직 확인 중이에요.".into()
+                } else {
+                    out.send(Event::Request(name.to_string(), query.to_string()))
+                        .await?;
+                    LEAD.into()
+                }
             }
+            "cancel" => {
+                out.send(Event::Cancel).await?;
+                "네, 조회를 멈출게요.".into()
+            }
+            "reply" if !reply.is_empty() => reply.to_string(),
+            _ => "마지막 부분을 한 번 더 말씀해 주시겠어요?".into(),
         }
-        Ok::<_, anyhow::Error>(())
-    })
-    .await??;
-    eprintln!("stage=standard elapsed_ms={}", start.elapsed().as_millis());
-    out.send(Event::Cost(cost)).await?;
-    let mut lines = raw.lines().map(str::trim).filter(|s| !s.is_empty());
-    let q = lines.next().unwrap_or_default();
-    let response = lines.next().unwrap_or(q);
-    ensure!(!response.is_empty());
-    let q = if response == q { "" } else { q };
-    if !q.is_empty() {
-        text(out, json!({"kind":"user","text":q})).await?;
-    }
-    let draft;
-    let mut answer = response;
-    if is_audio_check(q) {
-        answer = "네, 잘 들려요.";
-    } else if let Some(state) = lines
-        .next()
-        .and_then(|l| l.strip_prefix("@주문"))
-        .map(str::trim)
-    {
-        let state = if state == "취소" { "" } else { state };
-        draft = draft_reply(state, response);
-        answer = &draft;
-        out.send(Event::State(state.chars().take(420).collect()))
-            .await?;
-    }
-    for (prefix, name) in [("@검색", "web_search"), ("@심화", "reason")] {
-        if let Some(arg) = answer.strip_prefix(prefix) {
-            let query = arg.trim();
-            out.send(Event::Request(
-                name.into(),
-                if query.is_empty() { q } else { query }.to_string(),
-            ))
-            .await?;
-            answer = LEAD;
-        }
-    }
-    if answer.starts_with("@취소") {
-        out.send(Event::Cancel).await?;
-        answer = "네, 조회를 멈출게요.";
-    }
-    out.send(Event::Done(q.to_string(), answer.to_string()))
-        .await?;
-    say(app, answer, out).await
+    };
+    out.send(Event::Done(q.into(), answer.clone())).await?;
+    say(app, &answer, out).await
 }
 pub async fn call(client: &mut WebSocket, app: Arc<App>) -> Result<()> {
     let mut gate = vad::Gate::new(app.silence.min(280));
     let mut history = Vec::<Value>::new();
-    let mut order = String::new();
+    let mut order = order::Draft::default();
     let mut jobs = tokio::task::JoinSet::new();
     let mut tasks = tokio::task::JoinSet::new();
-    let mut active_query = None;
+    let mut active_query: Option<String> = None;
     let (mut tx, mut rx) = mpsc::channel(48);
     let mut pending: Option<(tokio::time::Instant, Vec<u8>)> = None;
     let mut greeting = true;
@@ -342,65 +312,156 @@ pub async fn call(client: &mut WebSocket, app: Arc<App>) -> Result<()> {
     client.send(Message::Text("ready".into())).await?;
     loop {
         tokio::select! {
-               frame=client.recv()=>match frame.transpose()?{
-               Some(Message::Text(cmd)) if greeting && cmd=="hello"=>{
-               greeting=false;
-               if let Some(pcm)=INTRO.get(){
-               client.send(Message::Text(json!({"kind":"ai","text":GREETING}).to_string().into())).await?;
-               client.send(Message::Binary(pcm.clone().into())).await?;
-               client.send(Message::Text("end".into())).await?;
-               }else{
-               let (a,out)=(app.clone(),tx.clone());
-               jobs.spawn(async move{finish(say(&a,GREETING,&out).await,&out).await});
-               }
-               }
-               Some(Message::Binary(pcm)) if pcm.len()==640=>match gate.push(&pcm){
-               vad::Action::Hold=>{},
-               vad::Action::Start=>{
-               recording=true;greeting=false;jobs.abort_all();
-               if pending.as_ref().is_some_and(|(at,_)|at.elapsed()>Duration::from_millis(1200)){pending=None;}
-               (tx,rx)=mpsc::channel(48);
-               client.send(Message::Text("clear".into())).await?;
-               }
-               vad::Action::End(audio)=>{
-               recording=false;
-               let audio=if let Some((_,mut prev))=pending.take() && prev.len()+audio.len()<=30*32000 {prev.extend(audio);prev}else{audio};
-               pending=Some((tokio::time::Instant::now(),audio.clone()));
-               let(a,out,context,state)=(app.clone(),tx.clone(),history.clone(),order.clone());
-               client.send(Message::Text("thinking".into())).await?;
-               jobs.spawn(async move{
-               let r=timeout(Duration::from_secs(15),turn(&a,audio,context,state,&out)).await;
-               finish(r.unwrap_or_else(|_|Err(anyhow::anyhow!("timeout"))),&out).await;
-               });
-               }
-               },
-               Some(Message::Ping(_)|Message::Pong(_))=>{},
-               _=>return Ok(())
-               },
-               Some(event)=rx.recv()=>match event{
-               Event::Wire(m)=>{pending=None;client.send(m).await?;}
-               Event::Cost(c)=>{total+=c;client.send(Message::Text(json!({"kind":"usage","micro":total}).to_string().into())).await?;}
-               Event::Done(q,a)=>{history.push(json!([q,a]));if history.len()>4{history.remove(0);}}
-               Event::State(s)=>{client.send(Message::Text(json!({"kind":"order","text":s}).to_string().into())).await?;order=s;}
-               Event::Cancel=>{active_query=None; tasks.shutdown().await;client.send(Message::Text("cancelled".into())).await?;}
-               Event::Request(name,q)=>{
-        if active_query.as_ref()==Some(&q){continue;} active_query=Some(q.clone());
-               tasks.shutdown().await;
-               client.send(Message::Text(json!({"kind":"task","search":name=="web_search"}).to_string().into())).await?;
-               tasks.spawn(tools::Job{id:q.clone(),name}.run(app.clone(),q));
-               }
-               },
-               Some(_)=jobs.join_next(),if !jobs.is_empty()=>{},
-               Some(Ok((q,data)))=tasks.join_next(),if !tasks.is_empty()&&!recording&&jobs.is_empty()&&rx.is_empty()=>{
-               active_query=None; let answer=data["answer"].as_str().unwrap_or("지금은 확인하기 어려워요. 잠시 뒤 다시 물어봐 주세요.").split("\n\n").next().unwrap_or_default().chars().take(420).collect::<String>();
-               client.send(Message::Text(json!({"kind":"finished","ok":data.get("error").is_none(),"links":tools::links(&data)}).to_string().into())).await?;
-               let(a,out)=(app.clone(),tx.clone());
-               jobs.spawn(async move{
-               let _=out.send(Event::Done(q,answer.clone())).await;
-               finish(say(&a,&answer,&out).await,&out).await;
-               });
-               }
-               }
+            frame = client.recv() => {
+                match frame.transpose()? {
+                    Some(Message::Text(cmd)) if greeting && cmd == "hello" => {
+                        greeting = false;
+                        if let Some(pcm) = INTRO.get() {
+                            client
+                                .send(Message::Text(
+                                    json!({"kind":"ai","text":GREETING}).to_string().into(),
+                                ))
+                                .await?;
+                            client.send(Message::Binary(pcm.clone().into())).await?;
+                            client.send(Message::Text("end".into())).await?;
+                        } else {
+                            let (a, out) = (app.clone(), tx.clone());
+                            jobs.spawn(
+                                async move { finish(say(&a, GREETING, &out).await, &out).await },
+                            );
+                        }
+                    }
+                    Some(Message::Text(cmd)) if cmd == "cancel" => {
+                        tasks.shutdown().await;
+                        active_query = None;
+                        client.send(Message::Text("cancelled".into())).await?;
+                    }
+                    Some(Message::Binary(pcm)) if pcm.len() == 640 => match gate.push(&pcm) {
+                        vad::Action::Hold => {}
+                        vad::Action::Start => {
+                            recording = true;
+                            greeting = false;
+                            jobs.abort_all();
+                            if pending
+                                .as_ref()
+                                .is_some_and(|(at, _)| at.elapsed() > Duration::from_millis(1200))
+                            {
+                                pending = None;
+                            }
+                            (tx, rx) = mpsc::channel(48);
+                            client.send(Message::Text("clear".into())).await?;
+                        }
+                        vad::Action::End(audio) => {
+                            recording = false;
+                            let audio = if let Some((_, mut prev)) = pending.take()
+                                && prev.len() + audio.len() <= 30 * 32000
+                            {
+                                prev.extend(audio);
+                                prev
+                            } else {
+                                audio
+                            };
+                            pending = Some((tokio::time::Instant::now(), audio.clone()));
+                            let active = active_query.clone();
+                            let (a, out, context, state) =
+                                (app.clone(), tx.clone(), history.clone(), order.clone());
+                            client.send(Message::Text("thinking".into())).await?;
+                            jobs.spawn(async move {
+                                let r = timeout(
+                                    Duration::from_secs(15),
+                                    turn(&a, audio, context, state, active, &out),
+                                )
+                                .await;
+                                finish(r.unwrap_or_else(|_| Err(anyhow::anyhow!("timeout"))), &out)
+                                    .await;
+                            });
+                        }
+                    },
+                    Some(Message::Ping(_) | Message::Pong(_)) => {}
+                    _ => return Ok(()),
+                }
+            }
+            Some(event) = rx.recv() => {
+                match event {
+                    Event::Wire(m) => {
+                        pending = None;
+                        client.send(m).await?;
+                    }
+                    Event::Cost(c) => {
+                        total += c;
+                        client
+                            .send(Message::Text(
+                                json!({"kind":"usage","micro":total}).to_string().into(),
+                            ))
+                            .await?;
+                    }
+                    Event::Done(q, a) => {
+                        history.push(json!([q, a]));
+                        if history.len() > 6 {
+                            history.remove(0);
+                        }
+                    }
+                    Event::State(s) => {
+                        client
+                            .send(Message::Text(
+                                json!({"kind":"order","text":s.summary()})
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await?;
+                        order = s;
+                    }
+                    Event::Cancel => {
+                        active_query = None;
+                        tasks.shutdown().await;
+                        client.send(Message::Text("cancelled".into())).await?;
+                    }
+                    Event::Request(name, q) => {
+                        if active_query.as_ref() == Some(&q) {
+                            continue;
+                        }
+                        active_query = Some(q.clone());
+                        tasks.shutdown().await;
+                        client
+                            .send(Message::Text(
+                                json!({"kind":"task","search":name=="web_search"})
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await?;
+                        tasks.spawn(assistant::resolve(app.clone(), name, q));
+                    }
+                }
+            }
+            Some(_) = jobs.join_next(), if !jobs.is_empty() => {}
+            Some(Ok((q, data))) = tasks.join_next(),
+                if !tasks.is_empty() && !recording && jobs.is_empty() && rx.is_empty() => {
+                active_query = None;
+                if let Some(c) = data["micro"].as_f64().filter(|c| *c > 0.) {
+                    total += c;
+                    client
+                        .send(Message::Text(
+                            json!({"kind":"usage","micro":total}).to_string().into(),
+                        ))
+                        .await?;
+                }
+                let answer = data["answer"]
+                    .as_str()
+                    .unwrap_or("지금은 확인하기 어려워요. 잠시 뒤 다시 물어봐 주세요.")
+                    .split("\n\n")
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(420)
+                    .collect::<String>();
+                client.send(Message::Text(json!({"kind":"finished","provider":data["provider"],"ok":data.get("error").is_none(),"links":tools::links(&data)}).to_string().into())).await?;
+                let (a, out) = (app.clone(), tx.clone());
+                jobs.spawn(async move {
+                    let _ = out.send(Event::Done(q, answer.clone())).await;
+                    finish(say(&a, &answer, &out).await, &out).await;
+                });
+            }
+        }
     }
 }
 async fn finish(result: Result<()>, out: &Out) {
@@ -424,42 +485,11 @@ fn is_audio_check(q: &str) -> bool {
             })
         })
 }
-fn draft_reply(state: &str, answer: &str) -> String {
-    if state.is_empty() {
-        return "주문 초안을 지웠어요.".to_string();
-    }
-    if [
-        "준비",
-        "하겠습니다",
-        "해 드릴게",
-        "해드릴게",
-        "접수",
-        "완료",
-        "결제",
-        "확정",
-        "보내드",
-        "예약",
-        "배달해",
-    ]
-    .iter()
-    .any(|s| answer.contains(s))
-    {
-        return format!("{state}, 이렇게 정리하면 될까요?");
-    }
-    answer.to_string()
-}
 #[test]
 fn check_does_not_repeat_previous_search() {
     assert!(is_audio_check("네 말 들려?"));
     assert!(!is_audio_check("목소리가 왜 잘 안 들려? 검색해 줘"));
 }
-#[test]
-fn no_false_order_confirmation() {
-    let draft = "김치찌개 1개, 공깃밥 2개 포장";
-    let answer = draft_reply(draft, "주문 접수가 완료됐어요.");
-    assert!(answer.contains(draft) && !answer.contains("완료"));
-}
-
 #[tokio::test]
 async fn delayed_synthesis_plays_only_the_winner() {
     fallback_test(false).await;

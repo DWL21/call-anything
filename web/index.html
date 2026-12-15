@@ -30,7 +30,7 @@ article{margin:32px 0}article b{margin-right:auto}#erase{background:transparent;
 <main>
 <header><b>Call Anything</b><small>한국어 음성 통화</small></header>
 <div class="modes" role="group" aria-label="통화 모델">
-<button id="standard" aria-pressed="true">일반 Gemini<small>저비용 · Flash-Lite</small></button>
+<button id="standard" aria-pressed="true">일반 Gemini<small>일반 대화 · 주문 정리</small></button>
 <button id="live" aria-pressed="false">Gemini Live<small>실시간 · 3.8 Live</small></button></div>
 <section>
 <div id="bars" aria-hidden="true"></div>
@@ -40,8 +40,8 @@ article{margin:32px 0}article b{margin-right:auto}#erase{background:transparent;
 </section>
 <footer><span id="time">00:00 / 05:00</span><span id="delay">첫 응답 추정 · —</span></footer>
 <article><header><b>대화 기록</b><button id="erase">지우기</button></header>
-<p id="order" hidden></p><p id="task" role="status" hidden></p><div id="log"></div><small id="usage"></small>
-<p>통화 음성은 Google Cloud로 전송됩니다. 검색과 복잡한 추론에는 질문을 텍스트로 정리해 Codex에 보냅니다. 이 서버는 음성이나 대화 내용을 저장하지 않아요. 화면의 기록은 새로고침하면 사라집니다.</p>
+<p id="order" hidden></p><div id="task" role="status" hidden><span id="progress"></span> <button id="cancel" hidden>조회 취소</button></div><div id="log"></div><small id="usage"></small>
+<p>통화 음성은 Google Cloud로 전송됩니다. 검색과 복잡한 추론에는 질문을 텍스트로 정리해 Codex 또는 Gemini 4 Hydrogen(EU)에 보냅니다. 주문은 초안만 정리하며 매장으로 전송되지 않아요. 이 서버는 음성이나 대화 내용을 저장하지 않아요. 화면의 기록은 새로고침하면 사라집니다.</p>
 </article>
 </main>
 <script>
@@ -67,12 +67,18 @@ function caption({kind,text}){
 }
 function event(c,msg){
   if(msg.kind==='order'){
-    $('order').hidden=!msg.text;$('order').textContent='주문 초안 · 실제 접수 전  '+msg.text
+    $('order').hidden=!msg.text;$('order').textContent='주문 초안 · 매장 전송 안 됨  '+msg.text
   }else if(msg.kind==='task'){
     $('task').hidden=false
-    $('task').textContent=(msg.search?'웹에서 찾고 있어요.':'조건을 검토하고 있어요.')+' 계속 말씀하셔도 돼요.'
+    $('cancel').hidden=mode!=='standard'
+    $('progress').textContent=(msg.search?'웹에서 찾고 있어요.':'조건을 검토하고 있어요.')+' 계속 말씀하셔도 돼요.'
   }else if(msg.kind==='finished'){
     $('task').hidden=true
+    if(msg.ok&&msg.provider){
+      const note=$('log').appendChild(document.createElement('small'))
+      note.textContent=msg.provider+' · '+(msg.links.length?'검색':'추론')
+      line=null
+    }
     if(!msg.links.length)return
     const box=$('log').appendChild(document.createElement('div'))
     box.className='sources'
@@ -179,6 +185,7 @@ async function start(){
     }
   }catch(e){stop(c,e.name==='NotAllowedError'?'마이크 권한이 필요해요':'마이크 연결을 확인해 주세요')}
 }
+$('cancel').onclick=()=>{if(current?.ws?.readyState===1&&mode==='standard')current.ws.send('cancel')}
 $('call').onclick=start
 $('key').onkeydown=e=>{if(e.key==='Enter')start()}
 window.onpagehide=()=>current&&stop(current,'통화를 마쳤어요')
