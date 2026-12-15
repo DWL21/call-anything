@@ -1,0 +1,17 @@
+services:
+  voice:
+    build: .
+    ports: ["127.0.0.1:8787:8787"]
+    environment:
+      GOOGLE_APPLICATION_CREDENTIALS: /run/private/adc.json
+      GCP_PROJECT: ${GCP_PROJECT:?set GCP_PROJECT}
+      LOCATION: ${LOCATION:-us-central1}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.8-live}
+      VOICE: ${VOICE:-Achird}
+      SILENCE_MS: ${SILENCE_MS:-350}
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://localhost:8787}
+      CALL_TOKEN: ${CALL_TOKEN:?set CALL_TOKEN}
+    volumes: ["./secrets:/run/private:ro"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]

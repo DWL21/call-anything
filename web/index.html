@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Call Anything · 한국어 AI 통화</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f5ef;color:#193728;font:16px/1.55 system-ui,sans-serif;word-break:keep-all}
+main{max-width:680px;padding:24px;margin:auto}header,footer,.row{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{margin-bottom:28px}header b{letter-spacing:-1px;font-size:21px}small,footer,p{color:#53675b;font-size:14px}
+section{background:#123a30;color:white;border-radius:28px;text-align:center;padding:34px 20px 26px}
+h1{font-size:clamp(23px,5vw,31px);margin:20px 0 8px;letter-spacing:-1.3px}section p{color:#c1d6c9;margin:0 0 28px}
+#bars{height:86px;display:flex;gap:5px;align-items:center;justify-content:center}
+i{display:block;border-radius:6px;width:6px;background:#bbfa97;transition:height .09s}
+button,input{font:inherit;border-radius:16px;border:0;padding:14px;min-width:0}
+button{background:#bcfb9d;color:#102e21;font-weight:700;cursor:pointer;flex:1}button:disabled{opacity:.6}
+input{flex:1.3;background:#ffffff19;color:white}input::placeholder{color:#c4d4ce}
+.active{background:#ffb9a8}.row{max-width:420px;margin:auto}footer{margin:16px 2px}
+article{margin:32px 0}article b{margin-right:auto}#erase{background:transparent;padding:6px;color:#51695b;flex:none;font-size:14px}
+#log{overflow:auto;max-height:38vh}#log div{margin:10px 0;padding:12px 16px;border-radius:16px;background:white;overflow-wrap:anywhere;max-width:92%;width:fit-content}
+#log .user{background:#d8efcf;margin-left:auto}#log div:before{display:block;font-size:12px;font-weight:bold;content:'AI';opacity:.65}#log .user:before{content:'나'}
+@media(max-width:480px){main{padding:16px}.row{flex-direction:column}.row>*{width:100%}}
+</style>
+<main>
+<header><b>Call Anything</b><small>한국어 · Gemini Live</small></header>
+<section>
+<div id="bars" aria-hidden="true"></div>
+<h1 id="status" role="status">무엇이든 물어보세요</h1>
+<p id="hint">‘듣고 있어요’가 뜨면 말씀해 주세요.</p>
+<div class="row"><input type="password" id="key" placeholder="통화 접속 코드" aria-label="통화 접속 코드" autocomplete="off"><button id="call">통화 시작</button></div>
+</section>
+<footer><span id="time">00:00 / 05:00</span><span id="delay">첫 응답 추정 · —</span></footer>
+<article><header><b>대화 기록</b><button id="erase">지우기</button></header>
+<div id="log"></div>
+<p>통화 중 음성이 Google Cloud로 전송됩니다. 이 서버는 음성이나 대화 내용을 저장하지 않아요. 화면의 기록은 새로고침하면 사라집니다.</p>
+</article>
+</main>
+<script>
+const $=id=>document.getElementById(id)
+const bars=Array.from({length:25},()=>$('bars').appendChild(document.createElement('i')))
+function draw(v){bars.forEach((b,i)=>b.style.height=5+Math.abs(Math.cos(i*.51))*(12+68*v)+'px')}
+draw(0)
+let current=null,line
+$('erase').onclick=()=>{$('log').replaceChildren();line=null}
+function caption({kind,text}){
+  if(!line||line.className!==kind){
+    line=$('log').appendChild(document.createElement('div'));line.className=kind
+  }
+  line.append(text)
+  $('log').scrollTop=$('log').scrollHeight
+}
+function clearAudio(c){
+  for(const src of c.sources)src.stop()
+  c.sources.clear();c.next=0
+}
+function stop(c,reason){
+  if(current!==c)return
+  current=null;clearInterval(c.clock);clearAudio(c)
+  c.stream?.getTracks().forEach(t=>t.stop());c.ws?.close();c.ctx?.close();c.out?.close()
+  $('key').hidden=false;$('call').className='';$('call').textContent='통화 시작'
+  $('status').textContent=reason;$('hint').textContent='‘듣고 있어요’가 뜨면 말씀해 주세요.';draw(0)
+}
+function play(c,data){
+  const pcm=new Int16Array(data),out=c.out
+  const buf=out.createBuffer(1,pcm.length,24000),ch=buf.getChannelData(0)
+  for(let i=0;i<pcm.length;i++)ch[i]=pcm[i]/32768
+  const src=out.createBufferSource();src.buffer=buf;src.connect(out.destination)
+  c.next=Math.max(out.currentTime+.012,c.next)
+  if(c.waiting&&c.last){
+    $('delay').textContent='첫 응답 추정 · '+Math.round(performance.now()-c.last+(c.next-out.currentTime)*1000)+' ms'
+    c.waiting=false
+  }
+  src.start(c.next);c.next+=buf.duration;c.sources.add(src);src.onended=()=>c.sources.delete(src)
+}
+async function start(){
+  if(current)return stop(current,'통화를 마쳤어요')
+  if(!$('key').value){$('key').focus();$('status').textContent='접속 코드를 입력해 주세요';return}
+  const c=current={sources:new Set(),next:0,waiting:true}
+  line=null;$('key').hidden=true;$('call').className='active';$('call').textContent='통화 종료'
+  $('status').textContent='연결 중이에요';$('delay').textContent='첫 응답 추정 · —'
+  try{
+    $('time').textContent='00:00 / 05:00'
+    c.ctx=new AudioContext({sampleRate:16000,latencyHint:'interactive'})
+    c.out=new AudioContext({latencyHint:'interactive'})
+    await Promise.all([c.ctx.resume(),c.out.resume(),c.ctx.audioWorklet.addModule('/mic.js')])
+    if(current!==c)return
+    const stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,channelCount:1}})
+    if(current!==c){stream.getTracks().forEach(t=>t.stop());return}
+    c.stream=stream
+    const ws=c.ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/call')
+    ws.binaryType='arraybuffer'
+    ws.onopen=()=>ws.send($('key').value)
+    ws.onclose=()=>stop(c,'연결이 끊겼어요')
+    ws.onmessage=({data})=>{
+      if(current!==c)return
+      if(data instanceof ArrayBuffer)return play(c,data)
+      if(data==='ready'){
+        $('status').textContent='듣고 있어요';$('hint').textContent='AI가 말하는 중에도 끼어들 수 있어요.'
+        const started=performance.now()
+        c.clock=setInterval(()=>{
+          const t=Math.floor((performance.now()-started)/1000)
+          $('time').textContent=new Date(t*1000).toISOString().slice(14,19)+' / 05:00'
+        },500)
+        const capture=c.capture=new AudioWorkletNode(c.ctx,'capture')
+        capture.port.onmessage=({data})=>{
+          if(ws.readyState!==1)return
+          if(ws.bufferedAmount>32000)return stop(c,'네트워크가 불안정해요')
+          ws.send(data)
+          const rms=Math.sqrt(data.reduce((s,v)=>s+v*v,0)/data.length)/32768
+          if(rms>.018)c.last=performance.now()
+          draw(Math.min(1,rms*9))
+        }
+        c.ctx.createMediaStreamSource(stream).connect(capture).connect(c.ctx.destination)
+      }else if(data==='clear'||data==='end'){
+        if(data==='clear')clearAudio(c)
+        c.waiting=true;line=null
+      }else if(data.startsWith('{'))caption(JSON.parse(data))
+      else stop(c,({denied:'접속 코드를 확인해 주세요',limit:'5분 통화를 마쳤어요',busy:'지금은 통화 중이에요',failed:'AI 연결에 실패했어요'})[data]||'통화가 종료됐어요')
+    }
+  }catch(e){stop(c,e.name==='NotAllowedError'?'마이크 권한이 필요해요':'마이크 연결을 확인해 주세요')}
+}
+$('call').onclick=start
+$('key').onkeydown=e=>{if(e.key==='Enter')start()}
+window.onpagehide=()=>current&&stop(current,'통화를 마쳤어요')
+</script></html>
