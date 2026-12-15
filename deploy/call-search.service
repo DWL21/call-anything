@@ -1,0 +1,20 @@
+[Unit]
+Description=Call Anything private Codex search
+After=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+UMask=0007
+RuntimeDirectory=call-search
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+ExecStart=/usr/bin/node /home/ubuntu/call-anything/deploy/search.mjs
+Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+MemoryMax=600M
+
+[Install]
+WantedBy=multi-user.target

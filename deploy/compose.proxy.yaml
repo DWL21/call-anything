@@ -1,0 +1,6 @@
+services:
+  voice:
+    restart: unless-stopped
+    group_add: ["1000"]
+    volumes:
+      - /run/call-search:/run/call-search:ro

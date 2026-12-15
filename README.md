@@ -6,16 +6,16 @@
 flowchart LR
   A[브라우저 AudioWorklet] <-->|HTTPS / WSS| B[Cloudflare Tunnel]
   B <-->|로컬 포트| C[Docker · Rust Axum]
-  C -->|질문 음성| D[Vertex AI Gemini 3.8 Flash]
-  D -->|일반 답변| T[Gemini 3.8 Flash-Lite TTS]
-  D -->|최신 정보| S[Google 검색] --> T
-  D -->|심화 질문 텍스트| R[선택적 Codex 프록시] --> T
-  T -->|24 kHz PCM| C
+  C <-->|일반 음성 질문| F[Gemini 3.1 Flash-Lite]
+  C <-->|음성 합성| T[Gemini 3.8 Flash-Lite TTS]
+  C <-->|실시간 음성| D[Vertex AI Gemini 3.8 Live]
+  C <-->|검색 질문과 출처| S[Codex 검색 프록시]
+  C <-->|추론 질문과 결과| R[Codex 추론 프록시]
 ```
 
 ## 로컬 실행
 
-Docker Compose, Google Cloud CLI, Vertex AI API가 활성화된 프로젝트와 추론 권한이 필요합니다. [Gemini 3.8 Flash](https://docs.cloud.google.com/gemini/platform/models/gemini/3-8-flash)와 [Gemini 3.8 Flash-Lite TTS](https://docs.cloud.google.com/gemini/platform/models/text-to-speech)를 사용합니다. 기본 음색은 Achird입니다.
+Docker Compose, Google Cloud CLI, Vertex AI API가 활성화된 프로젝트와 추론 권한이 필요합니다. 통화 전에 일반 Gemini 또는 Gemini Live를 선택합니다. 기본값은 일반입니다. 기본 음색은 Achird입니다.
 
 ```sh
 umask 077
@@ -40,19 +40,39 @@ docker compose up -d --build
 
 ## 대화 처리
 
-- 브라우저에서 16kHz 모노 PCM16 LE를 20ms마다 보냅니다. 서버의 WebRTC VAD가 직전 약 240ms를 포함해 발화를 모읍니다. 발화 끝 무음은 기본 350ms입니다. 최대 30초 단위로 인식하고, 응답 전 짧은 쉼 뒤에 다시 말하면 이전 발화를 합쳐 재요청합니다.
-- Flash가 한 번의 요청으로 전사와 응답 경로를 정합니다. 일반 질문은 같은 요청에서 답합니다. Flash는 미국 멀티 리전을 먼저 사용합니다. 답변이 3.1초(검색은 4.2초) 안에 완성되지 않거나 오류가 발생하면 캐나다 리전으로 추가 요청을 보냅니다. 동시 추가 요청은 최대 4개이며 먼저 완성된 유효한 응답 한 개만 사용합니다. 일반 추론은 7.2초, 검색은 8.8초 한도입니다. 취소된 요청에도 요금이 발생할 수 있습니다.
-- 최신 정보는 별도 Flash 요청에서 Google 검색을 수행합니다. 출처가 없거나 8.8초가 지나면 확인 실패를 안내합니다. 검색 중에는 질문에 맞춰 짧게 안내합니다.
-- 심화 질문에만 선택적으로 REASONING_URL의 HTTPS 프록시를 사용합니다. 이때 서버의 secrets/proxy_token에 도구 사용이 제한된 전용 인증값을 넣습니다. 프록시 요청은 텍스트 질문과 직전 질문·답변 한 쌍을 포함한 prompt, model, effort 필드를 사용하고 응답에서 answer를 읽습니다. 기본값은 gpt-6.2-sol, low입니다. 한 번에 1건만 허용하며 4.6초 초과·혼잡·인증 실패 시 Flash의 답을 사용합니다. 프록시를 지정하지 않으면 Flash만 사용합니다.
-- 최근 세 번의 질의응답을 통화 메모리에 유지합니다. 새 발화가 들어오면 진행 중인 작업과 재생을 취소합니다. 브라우저 음성 합성은 사용하지 않습니다. 음성 합성은 global 엔드포인트에서 처리합니다. 서버 시작 시 고정 인사만 합성해 메모리에 보관하고, 답변은 Gemini TTS 출력이 도착하는 대로 140ms 재생 여유를 두고 이어 붙입니다.
-- 화면에 표시되는 토큰 수는 완료된 요청의 참고값입니다. [Vertex AI 요금](https://cloud.google.com/vertex-ai/generative-ai/pricing) 및 [음성 합성 요금](https://cloud.google.com/text-to-speech/pricing)을 참고하세요. 검색, 중복 요청, 취소, 추론, 프록시 비용은 청구서로 확인합니다.
+브라우저가 16kHz 모노 PCM16 LE 음성을 20ms 단위로 보냅니다.
+
+- 일반 모드 /call/standard 에서는 WebRTC VAD로 발화를 구분합니다. 발화 종료 무음은 SILENCE_MS와 280ms 중 작은 값입니다. 글로벌 Gemini 3.1 Flash-Lite가 짧은 답변과 전사문을 한 번에 생성하고 Gemini 3.8 Flash-Lite TTS가 음성을 스트리밍합니다. 최근 네 쌍의 대화 및 주문 초안을 통화 중에만 유지합니다. 서버 시작 시 공통 인사와 조회 안내 음성을 합성해 메모리에 보관합니다.
+- Live 모드 /call 에서는 us-central1의 Gemini 3.8 Live를 사용합니다. 서버는 긴 무음 전송을 줄이고 발화 직전 240ms를 포함합니다. Live가 발화 종료를 판단하고 24kHz 음성을 바로 스트리밍합니다. 발화 끝 무음 설정은 기본 350ms입니다.
+
+일상 대화는 선택한 Gemini 모델이 답합니다. 최신 정보나 복잡한 추론은 모델이 질문을 텍스트로 정리하면 Rust가 별도 작업으로 실행합니다. 사용자는 계속 말할 수 있습니다. 새 작업이 시작되면 이전 결과는 버립니다. Live는 WHEN_IDLE로 결과를 전달합니다. 일반 모드는 진행 중인 발화와 응답 생성이 끝나면 결과를 합성합니다. 도구 선택, 정정 및 취소 인식은 모델 판단에 따릅니다.
+
+### 음식 주문 테스트
+
+일반 모드에서 “김치찌개 두 개랑 된장찌개 한 개 포장해 주세요”, “김치찌개는 한 개로 바꾸고 공깃밥 두 개 추가해 주세요”, “지금까지 주문을 다시 알려 주세요” 순서로 말해 보세요. 화면의 초안에서 두 찌개가 각각 한 개, 공깃밥 두 개, 포장으로 유지되는지 확인합니다. 초안은 모델의 해석이며 실제 메뉴 검증, 결제, 매장 주문 접수 또는 전송은 수행하지 않습니다. Live에서는 대화 기록으로 확인합니다.
+
+### Codex 연결
+
+두 프록시 모두 gpt-6.2-sol과 low 설정을 사용합니다. 연동하지 않은 도구는 호출 시 확인 실패로 처리됩니다.
+
+- 심화 추론은 REASONING_URL에 HTTPS 엔드포인트, secrets/proxy_token에 전용 Bearer 토큰을 설정하세요. 프록시는 prompt, model, effort를 받고 answer를 반환합니다. 외부 도구가 차단된 권한을 사용하세요. 서버 프로세스당 동시 1건, 제한 시간 12초입니다.
+- 검색에는 호스트의 Node.js와 인증된 Codex CLI가 필요합니다. deploy/call-search.service의 사용자와 경로, deploy/compose.proxy.yaml의 그룹 번호를 호스트에 맞춥니다. 서비스 사용자 홈의 .local/bin/codex를 사용합니다. 아래 명령은 Ubuntu 예시입니다. 검색은 동시 2건, CLI 실행 시간 20초로 제한합니다. 검색 완료 이벤트와 HTTPS 출처가 있어야 결과를 전달합니다.
+
+```sh
+sudo install -m 644 deploy/call-search.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now call-search
+docker compose -f compose.yaml -f deploy/compose.proxy.yaml up -d --build
+```
+
+화면은 완료된 응답의 usageMetadata를 누적해 환율 1,400원으로 추정합니다. 일반 모드는 추론과 합성을 합산합니다. 시작 시 합성한 공통 음성 비용은 개별 통화에 배분하지 않습니다. 이전 문맥 재처리와 추론량에 따라 달라지며 중간에 끊긴 응답은 누락될 수 있습니다. Codex와 인프라 비용은 별도입니다.
 
 ## 운영과 검증
 
 프로세스당 MAX_CALLS 한도는 최대 100입니다. 코드별 동시 접속 수와 전체 한도 초과 시 busy를 반환합니다. 실서비스 처리량은 모델별 요청·토큰 할당량, 서버와 회선 상황에 따라 달라집니다. 일별 비용 차단은 없습니다. 현재 서비스는 웹 통화 전용이며 SMS, 일반 전화 연결, 장기 개인화 메모리는 제공하지 않습니다.
 
 - `cargo test --locked`로 기본 동작을 검사합니다.
-- `cargo test --release --locked -- --ignored --nocapture`는 100개 연결에서 각 5번씩 모의 HTTP 추론과 합성을 수행합니다. 101번째 연결 거절과 슬롯 반환도 확인합니다. 실제 GCP 동시 추론, WAN, 장시간 부하는 포함하지 않습니다.
-- Python websockets 15 이상으로 CALL_TOKEN과 PUBLIC_ORIGIN을 설정하고 `python3 tests/voice.py sample.pcm`을 실행하면 실제 API를 호출합니다. 짧은 무음 여백의 16kHz 모노 PCM16 LE 파일을 사용하세요. 이 시험은 전사 내용을 터미널에 출력합니다.
+- `cargo test --release --locked -- --ignored --nocapture`는 100개 연결에서 로컬 모의 Live 서버와 총 50,000개 음성 프레임을 교환합니다. 101번째 연결 거절과 슬롯 반환도 확인합니다. 실제 GCP 동시 추론, WAN, 장시간 부하는 포함하지 않습니다.
+- Python websockets 15 이상으로 CALL_TOKEN과 PUBLIC_ORIGIN을 설정하고 `python3 tests/voice.py sample.pcm` 또는 `python3 tests/voice.py sample.pcm live`을 실행하면 실제 API를 호출합니다. 짧은 무음 여백의 16kHz 모노 PCM16 LE 파일을 사용하세요. 이 시험은 전사 내용을 터미널에 출력합니다.
 
-서버에서 `docker compose logs --timestamps --since 15m voice`로 지연을 점검합니다. flash·search의 first_ms는 요청 시작부터 선택한 응답의 첫 텍스트까지, ms는 완성까지의 시간입니다. tts의 first_ms는 합성 요청부터 첫 음성 데이터까지입니다. turn의 elapsed_ms는 발화 종료 판정부터 답변 전송 작업이 끝날 때까지이며 브라우저 재생 지연과 다릅니다. 이 로그에는 발화, 전사문, 답변, 접속 코드를 넣지 않습니다.
+서버에서 `docker compose logs --timestamps --since 15m voice`로 지연을 점검합니다. 일반 모드의 stage=standard는 Gemini 요청 시간, stage=tts의 first_ms는 합성 요청에서 첫 음성까지의 시간입니다. stage=live의 response_ms는 최근 음량 기준을 넘은 입력부터 첫 출력 음성까지의 서버 관측값입니다. 잡음과 겹쳐 말하기의 영향을 받습니다. 도구의 elapsed_ms는 프록시 요청 소요 시간입니다. 브라우저 재생 지연은 별도입니다.

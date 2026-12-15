@@ -20,19 +20,28 @@ article{margin:32px 0}article b{margin-right:auto}#erase{background:transparent;
 #log{overflow:auto;max-height:38vh}#log div{margin:10px 0;padding:12px 16px;border-radius:16px;background:white;overflow-wrap:anywhere;max-width:92%;width:fit-content}
 #log .user{background:#d8efcf;margin-left:auto}#log div:before{display:block;font-size:12px;font-weight:bold;content:'AI';opacity:.65}#log .user:before{content:'나'}
 @media(max-width:480px){main{padding:16px}.row{flex-direction:column}.row>*{width:100%}}
-#log .sources:before{content:"Google 검색"}#log a{display:block;color:#146143;padding:3px 0}#usage{display:block;text-align:right}</style>
+#log .sources:before{content:"Codex 검색"}#log a{display:block;color:#146143;padding:3px 0}#task{background:#e1edda;padding:10px 14px;border-radius:12px}#usage{display:block;text-align:right}
+.modes{display:flex;gap:4px;border-radius:18px;padding:5px;background:#e4eade;margin-bottom:16px}
+.modes button{background:transparent;font-size:15px;padding:10px}
+.modes button[aria-pressed=true]{background:white;box-shadow:0 1px 4px #123a3022}
+.modes small{display:block;font-size:12px;font-weight:400}
+#order{padding:14px;background:#fff1cb;border-radius:14px;overflow-wrap:anywhere}
+</style>
 <main>
-<header><b>Call Anything</b><small>한국어 · Gemini 3.8 Flash</small></header>
+<header><b>Call Anything</b><small>한국어 음성 통화</small></header>
+<div class="modes" role="group" aria-label="통화 모델">
+<button id="standard" aria-pressed="true">일반 Gemini<small>저비용 · Flash-Lite</small></button>
+<button id="live" aria-pressed="false">Gemini Live<small>실시간 · 3.8 Live</small></button></div>
 <section>
 <div id="bars" aria-hidden="true"></div>
 <h1 id="status" role="status">무엇이든 물어보세요</h1>
-<p id="hint">‘듣고 있어요’가 뜨면 말씀해 주세요.</p>
+<p id="hint">연결되면 먼저 인사드릴게요.</p>
 <div class="row"><input type="password" id="key" placeholder="통화 접속 코드" aria-label="통화 접속 코드" autocomplete="off"><button id="call">통화 시작</button></div>
 </section>
 <footer><span id="time">00:00 / 05:00</span><span id="delay">첫 응답 추정 · —</span></footer>
 <article><header><b>대화 기록</b><button id="erase">지우기</button></header>
-<div id="log"></div><small id="usage"></small>
-<p>통화 중 음성이 Google Cloud로 전송되며 최신 정보는 Google 검색으로 확인합니다. 복잡한 질문은 전사문과 직전 대화 한 쌍을 Solveline의 Codex 프록시로 보낼 수 있습니다. 이 서버는 음성이나 대화 내용을 저장하지 않아요. 화면의 기록은 새로고침하면 사라집니다.</p>
+<p id="order" hidden></p><p id="task" role="status" hidden></p><div id="log"></div><small id="usage"></small>
+<p>통화 음성은 Google Cloud로 전송됩니다. 검색과 복잡한 추론에는 질문을 텍스트로 정리해 Codex에 보냅니다. 이 서버는 음성이나 대화 내용을 저장하지 않아요. 화면의 기록은 새로고침하면 사라집니다.</p>
 </article>
 </main>
 <script>
@@ -40,8 +49,15 @@ const $=id=>document.getElementById(id)
 const bars=Array.from({length:25},()=>$('bars').appendChild(document.createElement('i')))
 function draw(v){bars.forEach((b,i)=>b.style.height=5+Math.abs(Math.cos(i*.51))*(12+68*v)+'px')}
 draw(0)
-let current=null,line
-$('erase').onclick=()=>{$('log').replaceChildren();line=null;$('usage').textContent=''}
+let current=null,line,mode='standard'
+const modes=['standard','live']
+for(const m of modes)$(m).onclick=()=>{
+ if(current)return
+ mode=m
+ for(const k of modes)$(k).setAttribute('aria-pressed',String(k===m))
+ $('hint').textContent=mode==='standard'?'말을 마치면 답해요. 주문 내용을 정리할 수도 있어요.':'실시간으로 대화해요. 이전 대화 처리에도 요금이 발생해요.'
+}
+$('erase').onclick=()=>{$('log').replaceChildren();$('order').hidden=true;line=null;$('usage').textContent=''}
 function caption({kind,text}){
   if(!line||line.className!==kind){
     line=$('log').appendChild(document.createElement('div'));line.className=kind
@@ -50,10 +66,16 @@ function caption({kind,text}){
   $('log').scrollTop=$('log').scrollHeight
 }
 function event(c,msg){
-  if(msg.kind==='search'){
+  if(msg.kind==='order'){
+    $('order').hidden=!msg.text;$('order').textContent='주문 초안 · 실제 접수 전  '+msg.text
+  }else if(msg.kind==='task'){
+    $('task').hidden=false
+    $('task').textContent=(msg.search?'웹에서 찾고 있어요.':'조건을 검토하고 있어요.')+' 계속 말씀하셔도 돼요.'
+  }else if(msg.kind==='finished'){
+    $('task').hidden=true
+    if(!msg.links.length)return
     const box=$('log').appendChild(document.createElement('div'))
     box.className='sources'
-    box.append('검색어 '+msg.queries+'개')
     for(const {title,url} of msg.links){
       if(!url.startsWith('https://'))continue
       const a=box.appendChild(document.createElement('a'))
@@ -63,38 +85,28 @@ function event(c,msg){
     $('log').scrollTop=$('log').scrollHeight
     line=null
   }else if(msg.kind==='usage'){
-    const audio=(msg.details||[]).find(t=>t.modality==='AUDIO')
-    c.usage+=(c.usage?' · 검색 ':'입력 ')+(msg.input??'—')+' 토큰 (음성 '+(audio?.tokenCount??0)+') · 출력 '+(msg.output??'—')
-    $('usage').textContent=c.usage+(c.tts?' · 합성 '+c.tts:'')
-  }else if(msg.kind==='tts'){
-    c.tts+=msg.output||0
-    $('usage').textContent=c.usage+' · 합성 '+c.tts
-  }else if(msg.kind==='reasoning'){
-    $('hint').textContent='Codex가 검토한 답변이에요.'
-  }else if(msg.kind==='searching'){
-    $('hint').textContent='Google 검색으로 확인하고 있어요.'
-  }else if(msg.kind==='deep'){
-    $('status').textContent='조건을 확인하고 있어요'
-  }else caption(msg)
+    $('usage').textContent=(mode==='live'?'Live':'일반')+' 누적 추정 '+(msg.micro*1400/1e6).toFixed(2)+'원 · 환율 1,400원 · Codex 별도'
+  }else if(msg.kind==='user'||msg.kind==='ai')caption(msg)
 }
 function clearAudio(c){
   for(const src of c.sources)src.stop()
-  c.sources.clear();c.next=0
+  c.sources.clear();c.next=0;c.finished=false
 }
 function stop(c,reason){
   if(current!==c)return
-  current=null;clearInterval(c.clock);clearAudio(c)
+  current=null;for(const k of modes)$(k).disabled=false;$('task').hidden=true;clearInterval(c.clock);clearAudio(c)
   c.stream?.getTracks().forEach(t=>t.stop());c.ws?.close();c.ctx?.close();c.out?.close()
   $('key').hidden=false;$('call').className='';$('call').textContent='통화 시작'
-  $('status').textContent=reason;$('hint').textContent='‘듣고 있어요’가 뜨면 말씀해 주세요.';draw(0)
+  $('status').textContent=reason;$('hint').textContent='연결되면 먼저 인사드릴게요.';draw(0)
 }
 function play(c,data){
   const pcm=new Int16Array(data),out=c.out
   const buf=out.createBuffer(1,pcm.length,24000),ch=buf.getChannelData(0)
   for(let i=0;i<pcm.length;i++)ch[i]=pcm[i]/32768
   const src=out.createBufferSource();src.buffer=buf;src.connect(out.destination)
-  if(!c.next){
-    c.next=out.currentTime+.14
+  if(!c.next||c.finished){
+    c.finished=false
+    c.next=Math.max(c.next,out.currentTime+.10)
     $('status').textContent='답변 중이에요'
   }else if(c.next<out.currentTime){
     c.next=out.currentTime+.08
@@ -112,7 +124,9 @@ function play(c,data){
 async function start(){
   if(current)return stop(current,'통화를 마쳤어요')
   if(!$('key').value){$('key').focus();$('status').textContent='접속 코드를 입력해 주세요';return}
-  const c=current={sources:new Set(),next:0,waiting:true,gaps:0,tts:0,usage:""}
+  for(const k of modes)$(k).disabled=true
+  $('order').hidden=true
+  const c=current={sources:new Set(),next:0,waiting:true,gaps:0}
   line=null;$('usage').textContent='';$('key').hidden=true;$('call').className='active';$('call').textContent='통화 종료'
   $('status').textContent='연결 중이에요';$('delay').textContent='첫 응답 추정 · —'
   try{
@@ -124,7 +138,7 @@ async function start(){
     const stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,channelCount:1}})
     if(current!==c){stream.getTracks().forEach(t=>t.stop());return}
     c.stream=stream
-    const ws=c.ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/call')
+    const ws=c.ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+(mode==='standard'?'/call/standard':'/call'))
     ws.binaryType='arraybuffer'
     ws.onopen=()=>ws.send($('key').value)
     ws.onclose=()=>stop(c,'연결이 끊겼어요')
@@ -145,15 +159,17 @@ async function start(){
           if(ws.bufferedAmount>32000)return stop(c,'네트워크가 불안정해요')
           ws.send(data)
           const rms=Math.sqrt(data.reduce((s,v)=>s+v*v,0)/data.length)/32768
-          if(rms>.018)c.last=performance.now()
+          if(rms>.018){c.last=performance.now();c.waiting=true}
           draw(Math.min(1,rms*9))
         }
         c.ctx.createMediaStreamSource(stream).connect(capture).connect(c.ctx.destination)
       }else if(data==='clear'){
-        clearAudio(c);c.waiting=true;c.finished=false;c.tts=0;c.usage='';line=null
+        clearAudio(c);c.waiting=true;line=null
         $('status').textContent='듣고 있어요';$('hint').textContent='AI가 말하는 중에도 끼어들 수 있어요.'
       }else if(data==='thinking'){
         $('status').textContent='답변을 준비하고 있어요'
+      }else if(data==='cancelled'){
+        $('task').hidden=true
       }else if(data==='end'||data==='retry'){
         c.finished=true;line=null
         if(!c.sources.size)$('status').textContent='듣고 있어요'
