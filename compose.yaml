@@ -9,6 +9,7 @@ services:
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.8-live}
       VOICE: ${VOICE:-Achird}
       SILENCE_MS: ${SILENCE_MS:-350}
+      MAX_CALLS: ${MAX_CALLS:-100}
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://localhost:8787}
       CALL_TOKEN: ${CALL_TOKEN:?set CALL_TOKEN}
     volumes: ["./secrets:/run/private:ro"]

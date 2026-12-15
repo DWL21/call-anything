@@ -24,7 +24,8 @@ async def main():
             elif msg=='end':
                 break
             elif msg.startswith('{'):
-                print(json.loads(msg)['text'],end='',flush=True)
+                event = json.loads(msg)
+                print(event.get('text',event),end='',flush=True)
             else:
                 print(msg)
         task.cancel()
